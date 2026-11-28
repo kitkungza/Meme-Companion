@@ -4,6 +4,7 @@ import * as path from 'node:path';
 export interface ResolveOverlayOptions {
   configuredPath?: string;
   extensionPath: string;
+  managedRuntimeDir?: string;
   platform?: NodeJS.Platform;
   existsSync?: (targetPath: string) => boolean;
   readFileSync?: (targetPath: string, encoding: BufferEncoding) => string;
@@ -15,20 +16,20 @@ export type OverlayRuntimeResolution =
       overlayDir: string;
       electronBin: string;
       entryScript: string;
-      source: 'setting' | 'default-paths' | 'sibling';
+      source: 'setting' | 'managed' | 'default-paths' | 'sibling';
     }
   | {
       ok: false;
       reason: string;
     };
 
-function collectAncestorSearchDirs(overlayDir: string): string[] {
+function collectAncestorSearchDirs(overlayDir: string, platform: NodeJS.Platform): string[] {
   const dirs: string[] = [];
   const seen = new Set<string>();
   let current = path.resolve(overlayDir);
 
   for (let depth = 0; depth < 5; depth += 1) {
-    const key = process.platform === 'win32' ? current.toLowerCase() : current;
+    const key = platform === 'win32' ? current.toLowerCase() : current;
     if (!seen.has(key)) {
       seen.add(key);
       dirs.push(current);
@@ -48,7 +49,7 @@ function findElectronBinary(
   platform: NodeJS.Platform,
   existsSync: (targetPath: string) => boolean,
 ): string | null {
-  const searchDirs = collectAncestorSearchDirs(overlayDir);
+  const searchDirs = collectAncestorSearchDirs(overlayDir, platform);
 
   // Prefer native electron binary over .cmd shims on Windows to avoid flashing console windows.
   const nativeCandidates = (baseDir: string): string[] => {
@@ -103,7 +104,7 @@ function findElectronBinary(
 
 function validateOverlayDirectory(
   overlayDir: string,
-  source: 'setting' | 'default-paths' | 'sibling',
+  source: 'setting' | 'managed' | 'default-paths' | 'sibling',
   platform: NodeJS.Platform,
   existsSync: (targetPath: string) => boolean,
 ): OverlayRuntimeResolution {
@@ -176,6 +177,15 @@ export function resolveOverlayRuntime(options: ResolveOverlayOptions): OverlayRu
     };
   }
 
+  const managed =
+    typeof options.managedRuntimeDir === 'string' ? options.managedRuntimeDir.trim() : '';
+  if (managed.length > 0) {
+    const managedRes = validateOverlayDirectory(managed, 'managed', platform, existsSync);
+    if (managedRes.ok) {
+      return managedRes;
+    }
+  }
+
   const defaultOverlayDir = readDefaultOverlayDir(options.extensionPath, existsSync, readFileSync);
   if (defaultOverlayDir) {
     const res = validateOverlayDirectory(defaultOverlayDir, 'default-paths', platform, existsSync);
@@ -193,6 +203,6 @@ export function resolveOverlayRuntime(options: ResolveOverlayOptions): OverlayRu
   return {
     ok: false,
     reason:
-      'Could not locate the Meme Companion Electron overlay runtime. Configure "memeCompanion.overlayPath" to point to packages/overlay.',
+      'Floating overlay runtime is not installed yet. Click "Install Floating Overlay" for automatic one-time setup, or configure "memeCompanion.overlayPath".',
   };
 }

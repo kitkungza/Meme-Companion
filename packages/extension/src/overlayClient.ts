@@ -13,6 +13,7 @@ import {
   resolveOverlayRuntime,
   type OverlayRuntimeResolution,
 } from './overlayDiscovery';
+import { syncBundledOverlayCode } from './overlayInstaller';
 import type { StateStore } from './stateStore';
 
 export type OverlayConnectionState =
@@ -144,6 +145,7 @@ export class OverlayClient extends EventEmitter {
     return this.resolveRuntimeImpl({
       configuredPath: this.getConfiguredOverlayPath(),
       extensionPath: this.extensionPath,
+      managedRuntimeDir: this.stateStore.getManagedOverlayDir(),
     });
   }
 
@@ -470,6 +472,14 @@ export class OverlayClient extends EventEmitter {
     if (!runtime.ok) {
       this.setStatus({ state: 'missing-runtime', message: runtime.reason });
       return false;
+    }
+
+    if (runtime.source === 'managed') {
+      try {
+        syncBundledOverlayCode(this.extensionPath, this.stateStore.getManagedOverlayDir());
+      } catch {
+        // Proceed with existing managed files if sync fails.
+      }
     }
 
     this.setStatus({ state: 'connecting', overlayDir: runtime.overlayDir });

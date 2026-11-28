@@ -6,6 +6,14 @@ const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { app, BrowserWindow, dialog, ipcMain, Menu, screen } = require('electron');
 const { WebSocketServer, WebSocket } = require('ws');
+function loadSharedModule() {
+  try {
+    return require('@meme-companion/shared');
+  } catch {
+    return require('./vendor/shared');
+  }
+}
+
 const {
   AEMEATH_POSES,
   MAX_COMPANIONS,
@@ -14,7 +22,7 @@ const {
   VALID_SOUND_PRESETS,
   ensureIpv4First,
   inferDefaultSoundPreset,
-} = require('@meme-companion/shared');
+} = loadSharedModule();
 
 const { clampToDisplays } = require('./src/bounds');
 const {

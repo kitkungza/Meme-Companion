@@ -1,24 +1,41 @@
 {
   "name": "vscode-meme-companion",
   "displayName": "Meme Companion",
-  "description": "Floating hover-to-play anime & meme desktop companions for VS Code (Aemeath 6-pose pack, 7TV emotes, Codex Pet gallery, and custom GIF/WebP/audio).",
+  "description": "Floating hover-to-play anime & meme companions with sound for VS Code — drag anywhere on screen, search 7TV & Codex Pet (1,270+ pets), or attach custom GIFs & MP3s.",
   "version": "0.1.0",
-  "publisher": "meme-companion",
+  "publisher": "kitkungza",
   "license": "MIT",
+  "icon": "media/icon.png",
+  "galleryBanner": {
+    "color": "#1a1325",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitkungza/Meme-Companion.git"
+  },
+  "homepage": "https://github.com/kitkungza/Meme-Companion#readme",
+  "bugs": {
+    "url": "https://github.com/kitkungza/Meme-Companion/issues"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
-    "Other"
+    "Other",
+    "Visualization"
   ],
   "keywords": [
     "meme",
     "companion",
     "aemeath",
+    "wuthering waves",
     "7tv",
-    "codex-pet",
+    "codex pet",
+    "anime",
     "chibi",
-    "overlay"
+    "desktop pet",
+    "fun"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -53,6 +70,10 @@
         "title": "Meme Companion: Summon Aemeath (6-Pose Pack)"
       },
       {
+        "command": "memeCompanion.installOverlayRuntime",
+        "title": "Meme Companion: Install / Repair Floating Overlay Runtime"
+      },
+      {
         "command": "memeCompanion.toggleAllVisibility",
         "title": "Meme Companion: Toggle All Companions Visibility"
       },
@@ -71,7 +92,7 @@
         "memeCompanion.overlayPath": {
           "type": "string",
           "default": "",
-          "description": "Optional path to the @meme-companion/overlay directory when running outside the workspace."
+          "description": "Optional custom path to the overlay runtime directory (leave blank to use automatic managed runtime)."
         },
         "memeCompanion.poseCycleMs": {
           "type": "number",

@@ -811,6 +811,13 @@
     vscode.postMessage({ type: 'stopOverlay' });
   });
 
+  const btnInstallRuntime = document.getElementById('btn-install-runtime');
+  if (btnInstallRuntime) {
+    btnInstallRuntime.addEventListener('click', () => {
+      vscode.postMessage({ type: 'installOverlayRuntime' });
+    });
+  }
+
   document.getElementById('btn-configure-path').addEventListener('click', () => {
     vscode.postMessage({ type: 'configureOverlayPath' });
   });

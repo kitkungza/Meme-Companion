@@ -14,6 +14,7 @@ import {
 } from '@meme-companion/shared';
 import { OverlayClient } from '../src/overlayClient';
 import { resolveOverlayRuntime } from '../src/overlayDiscovery';
+import { syncBundledOverlayCode } from '../src/overlayInstaller';
 import { StateStore } from '../src/stateStore';
 
 function createTempDir(prefix: string): string {
@@ -728,5 +729,68 @@ test('OverlayClient respects autoRestore=false by starting empty, passing --no-r
     client.dispose();
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolveOverlayRuntime prefers managedRuntimeDir over default-paths and sibling', () => {
+  const extPath = path.resolve('/ext/installed');
+  const managedDir = path.resolve('/storage/overlay-runtime');
+  const mockFs = makeMockFs([
+    path.join(managedDir, 'main.js'),
+    path.join(managedDir, 'node_modules', 'electron', 'dist', 'electron.exe'),
+  ]);
+
+  const res = resolveOverlayRuntime({
+    extensionPath: extPath,
+    managedRuntimeDir: managedDir,
+    platform: 'win32',
+    existsSync: mockFs.existsSync,
+    readFileSync: mockFs.readFileSync,
+  });
+
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.source, 'managed');
+    assert.equal(res.overlayDir, managedDir);
+  }
+});
+
+test('syncBundledOverlayCode syncs overlay-app into managed runtime and preserves node_modules', () => {
+  const root = createTempDir('meme-sync-');
+  const extDir = path.join(root, 'ext');
+  const bundledDir = path.join(extDir, 'overlay-app');
+  const managedDir = path.join(root, 'managed');
+  try {
+    fs.mkdirSync(path.join(bundledDir, 'renderer'), { recursive: true });
+    fs.mkdirSync(path.join(bundledDir, 'vendor', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(bundledDir, 'main.js'), '// v1', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'preload.js'), '// preload', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'package.json'), '{"name":"rt"}', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'runtime-version.json'), '{"version":"0.1.0"}', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'renderer', 'index.html'), '<html></html>', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'vendor', 'shared', 'index.js'), 'module.exports={};', 'utf8');
+
+    // Simulate pre-existing Electron node_modules inside managedDir.
+    fs.mkdirSync(path.join(managedDir, 'node_modules', 'electron'), { recursive: true });
+    fs.writeFileSync(path.join(managedDir, 'node_modules', 'electron', 'sentinel.txt'), 'keep', 'utf8');
+
+    assert.equal(syncBundledOverlayCode(extDir, managedDir), true);
+    assert.equal(fs.readFileSync(path.join(managedDir, 'main.js'), 'utf8'), '// v1');
+    assert.equal(
+      fs.readFileSync(path.join(managedDir, 'node_modules', 'electron', 'sentinel.txt'), 'utf8'),
+      'keep',
+    );
+
+    // Update bundled code version -> managed runtime updates without touching node_modules.
+    fs.writeFileSync(path.join(bundledDir, 'main.js'), '// v2', 'utf8');
+    fs.writeFileSync(path.join(bundledDir, 'runtime-version.json'), '{"version":"0.2.0"}', 'utf8');
+    assert.equal(syncBundledOverlayCode(extDir, managedDir), true);
+    assert.equal(fs.readFileSync(path.join(managedDir, 'main.js'), 'utf8'), '// v2');
+    assert.equal(
+      fs.readFileSync(path.join(managedDir, 'node_modules', 'electron', 'sentinel.txt'), 'utf8'),
+      'keep',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

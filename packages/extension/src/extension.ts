@@ -191,6 +191,10 @@ export function activate(context: vscode.ExtensionContext): void {
       refreshUi();
       void vscode.window.showInformationMessage('Meme Companion overlay stopped.');
     }),
+    vscode.commands.registerCommand('memeCompanion.installOverlayRuntime', async () => {
+      await galleryProvider.installOverlayRuntimeWithProgress();
+      refreshUi();
+    }),
     vscode.commands.registerCommand('memeCompanion.statusBarAction', async () => {
       const current = overlayClient.getCompanions();
       if (current.length === 0) {

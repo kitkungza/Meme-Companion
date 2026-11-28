@@ -3,7 +3,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
-const { fetchWithTimeout, parseHttpUrl } = require('@meme-companion/shared');
+function loadSharedModule() {
+  try {
+    return require('@meme-companion/shared');
+  } catch {
+    return require('../vendor/shared');
+  }
+}
+
+const { fetchWithTimeout, parseHttpUrl } = loadSharedModule();
 
 const EXT_MIME_MAP = {
   '.gif': 'image/gif',

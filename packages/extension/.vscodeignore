@@ -5,6 +5,7 @@ test/**
 scripts/**
 dist/src/**
 dist/test/**
+dist/default-paths.json
 node_modules/**
 tsconfig.json
 *.ts

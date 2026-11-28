@@ -18,6 +18,7 @@ import {
   type SoundPresetId,
 } from '@meme-companion/shared';
 import type { OverlayClient, OverlayStatus } from './overlayClient';
+import { installManagedOverlayRuntime } from './overlayInstaller';
 import type { StateStore } from './stateStore';
 
 export const GALLERY_VIEW_ID = 'memeCompanion.galleryView';
@@ -222,7 +223,70 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private installingRuntime = false;
+
+  async installOverlayRuntimeWithProgress(): Promise<{ ok: boolean; reason?: string }> {
+    if (this.installingRuntime) {
+      return { ok: false, reason: 'Overlay runtime installation is already in progress.' };
+    }
+    this.installingRuntime = true;
+    try {
+      const result = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'Meme Companion: Installing Floating Overlay Runtime (one-time setup)...',
+          cancellable: false,
+        },
+        async (progress) => {
+          progress.report({ message: 'Downloading Electron & WebSocket runtime...' });
+          return installManagedOverlayRuntime(
+            this.extensionUri.fsPath,
+            this.stateStore.getManagedOverlayDir(),
+            (msg) => progress.report({ message: msg }),
+          );
+        },
+      );
+
+      this.overlayClient.refreshRuntimeStatus();
+      await this.postFullInitState();
+
+      if (result.ok) {
+        await this.postToast('info', 'Floating overlay runtime installed! Click Summon to spawn companions.');
+        return { ok: true };
+      }
+
+      const reason = result.reason || 'Failed to install floating overlay runtime.';
+      await this.postToast('error', reason);
+      if (reason.includes('nodejs.org')) {
+        const action = await vscode.window.showErrorMessage(reason, 'Download Node.js');
+        if (action === 'Download Node.js') {
+          await vscode.env.openExternal(vscode.Uri.parse('https://nodejs.org'));
+        }
+      }
+      return { ok: false, reason };
+    } finally {
+      this.installingRuntime = false;
+    }
+  }
+
   async summonCatalogItem(item: CatalogItem): Promise<{ ok: boolean; reason?: string }> {
+    const runtimeCheck = this.overlayClient.checkRuntimeAvailability();
+    if (!runtimeCheck.ok) {
+      const choice = await vscode.window.showInformationMessage(
+        'Meme Companion needs a one-time install of the floating overlay runtime (~100 MB) so characters can float anywhere on your screen.',
+        'Install Floating Overlay',
+        'Cancel',
+      );
+      if (choice !== 'Install Floating Overlay') {
+        await this.postToast('info', 'You can preview characters inside the sidebar or install the overlay anytime.');
+        return { ok: false, reason: runtimeCheck.reason };
+      }
+      const installRes = await this.installOverlayRuntimeWithProgress();
+      if (!installRes.ok) {
+        return installRes;
+      }
+    }
+
     const active = this.getActiveCompanions();
     if (active.length >= MAX_COMPANIONS) {
       const reason = `Maximum of ${MAX_COMPANIONS} floating companions reached. Remove one before adding another.`;
@@ -429,6 +493,11 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
           await this.overlayClient.ensureConnected();
         }
         await this.postFullInitState();
+        break;
+      }
+
+      case 'installOverlayRuntime': {
+        await this.installOverlayRuntimeWithProgress();
         break;
       }
 
@@ -846,13 +915,14 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     </header>
 
     <section id="missing-runtime-banner" class="fallback-banner is-hidden">
-      <div class="fallback-title">Floating Overlay Runtime Not Found</div>
+      <div class="fallback-title">Floating Overlay Setup (One-Time)</div>
       <p id="missing-runtime-reason" class="fallback-reason"></p>
       <div class="fallback-actions">
-        <button id="btn-configure-path" class="primary-btn" type="button">Configure Overlay Path</button>
+        <button id="btn-install-runtime" class="primary-btn" type="button">Install Floating Overlay</button>
+        <button id="btn-configure-path" class="secondary-btn" type="button">Choose Folder...</button>
         <button id="btn-retry-overlay" class="secondary-btn" type="button">Retry</button>
       </div>
-      <p class="fallback-hint">You can still preview characters live below while configuring the overlay path.</p>
+      <p class="fallback-hint">Installs Electron into VS Code extension storage once (~100 MB). You can preview characters below right away.</p>
     </section>
 
     <section id="live-preview-box" class="preview-stage-card is-hidden">

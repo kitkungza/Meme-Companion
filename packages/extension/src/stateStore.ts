@@ -85,6 +85,10 @@ export class StateStore {
     return path.join(this.storageDir, 'custom');
   }
 
+  getManagedOverlayDir(): string {
+    return path.join(this.storageDir, 'overlay-runtime');
+  }
+
   private getCodexCacheFilePath(): string {
     return path.join(this.storageDir, 'cache', 'codex-pets.json');
   }
