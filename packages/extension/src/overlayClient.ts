@@ -33,6 +33,10 @@ export interface OverlayClientOptions {
   extensionPath: string;
   stateStore: StateStore;
   getConfiguredOverlayPath: () => string;
+  spawnImpl?: typeof spawn;
+  resolveRuntimeImpl?: typeof resolveOverlayRuntime;
+  spawnTimeoutMs?: number;
+  pollIntervalMs?: number;
 }
 
 function isPidAlive(pid: number): boolean {
@@ -67,9 +71,15 @@ export class OverlayClient extends EventEmitter {
   private readonly extensionPath: string;
   private readonly stateStore: StateStore;
   private readonly getConfiguredOverlayPath: () => string;
+  private readonly spawnImpl: typeof spawn;
+  private readonly resolveRuntimeImpl: typeof resolveOverlayRuntime;
+  private readonly spawnTimeoutMs: number;
+  private readonly pollIntervalMs: number;
 
   private ws: WebSocket | null = null;
+  private tryConnectInFlight: Promise<boolean> | null = null;
   private connectInFlight: Promise<boolean> | null = null;
+  private readonly pendingSockets = new Set<WebSocket>();
   private companions: CompanionInstance[];
   private status: OverlayStatus;
   private disposed = false;
@@ -79,6 +89,10 @@ export class OverlayClient extends EventEmitter {
     this.extensionPath = options.extensionPath;
     this.stateStore = options.stateStore;
     this.getConfiguredOverlayPath = options.getConfiguredOverlayPath;
+    this.spawnImpl = options.spawnImpl ?? spawn;
+    this.resolveRuntimeImpl = options.resolveRuntimeImpl ?? resolveOverlayRuntime;
+    this.spawnTimeoutMs = options.spawnTimeoutMs ?? 10_000;
+    this.pollIntervalMs = options.pollIntervalMs ?? 120;
     this.companions = this.stateStore.loadState().companions;
     this.status = { state: 'disconnected' };
     this.refreshRuntimeStatus();
@@ -97,7 +111,7 @@ export class OverlayClient extends EventEmitter {
   }
 
   checkRuntimeAvailability(): OverlayRuntimeResolution {
-    return resolveOverlayRuntime({
+    return this.resolveRuntimeImpl({
       configuredPath: this.getConfiguredOverlayPath(),
       extensionPath: this.extensionPath,
     });
@@ -207,6 +221,26 @@ export class OverlayClient extends EventEmitter {
     }
   }
 
+  private closeOrTerminateSocket(
+    socket: WebSocket,
+    reason: string,
+    forceTerminate = false,
+  ): void {
+    try {
+      if (!forceTerminate && socket.readyState === WebSocket.OPEN) {
+        socket.close(1000, reason);
+      } else {
+        socket.terminate();
+      }
+    } catch {
+      try {
+        socket.terminate();
+      } catch {
+        // Ignore socket cleanup errors.
+      }
+    }
+  }
+
   private connectToSession(session: SessionInfo, overlayDir?: string): Promise<boolean> {
     if (this.disposed) {
       return Promise.resolve(false);
@@ -215,6 +249,7 @@ export class OverlayClient extends EventEmitter {
     return new Promise((resolve) => {
       const wsUrl = `ws://127.0.0.1:${session.port}?token=${encodeURIComponent(session.token)}`;
       const socket = new WebSocket(wsUrl);
+      this.pendingSockets.add(socket);
       let settled = false;
 
       const finish = (ok: boolean): void => {
@@ -223,15 +258,12 @@ export class OverlayClient extends EventEmitter {
         }
         settled = true;
         clearTimeout(timeoutId);
+        this.pendingSockets.delete(socket);
         resolve(ok);
       };
 
       const timeoutId = setTimeout(() => {
-        try {
-          socket.terminate();
-        } catch {
-          // Ignore terminate error on connect timeout.
-        }
+        this.closeOrTerminateSocket(socket, 'Handshake timeout', true);
         finish(false);
       }, 4000);
 
@@ -248,6 +280,15 @@ export class OverlayClient extends EventEmitter {
         }
 
         if (!settled && parsed.type === 'hello') {
+          if (this.disposed) {
+            this.closeOrTerminateSocket(socket, 'Disposed during handshake', true);
+            finish(false);
+            return;
+          }
+          if (this.ws && this.ws !== socket) {
+            this.closeOrTerminateSocket(this.ws, 'Replaced by newer overlay connection');
+            this.ws = null;
+          }
           this.ws = socket;
           this.setStatus({
             state: 'connected',
@@ -263,20 +304,20 @@ export class OverlayClient extends EventEmitter {
       });
 
       socket.once('open', () => {
-        // Fallback settle if hello arrives right after open; keep short wait if needed.
         if (this.disposed) {
-          socket.close();
+          this.closeOrTerminateSocket(socket, 'Disposed during handshake', true);
           finish(false);
         }
       });
 
-      socket.once('error', () => {
+      socket.on('error', () => {
         if (!settled) {
           finish(false);
         }
       });
 
       socket.once('close', () => {
+        this.pendingSockets.delete(socket);
         if (this.ws === socket) {
           this.ws = null;
           if (!this.disposed) {
@@ -293,17 +334,10 @@ export class OverlayClient extends EventEmitter {
     });
   }
 
-  async tryConnectExisting(): Promise<boolean> {
+  private async tryConnectExistingInternal(): Promise<boolean> {
     if (this.disposed) {
       return false;
     }
-    if (this.isConnected()) {
-      return true;
-    }
-    if (this.connectInFlight) {
-      return this.connectInFlight;
-    }
-
     const session = this.readLiveSession();
     if (!session) {
       this.companions = this.stateStore.loadState().companions;
@@ -316,10 +350,30 @@ export class OverlayClient extends EventEmitter {
       session,
       runtime.ok ? runtime.overlayDir : undefined,
     );
-    if (!connected) {
+    if (!connected && !this.disposed) {
       this.refreshRuntimeStatus();
     }
     return connected;
+  }
+
+  async tryConnectExisting(): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+    if (this.isConnected()) {
+      return true;
+    }
+    if (this.connectInFlight) {
+      return this.connectInFlight;
+    }
+    if (this.tryConnectInFlight) {
+      return this.tryConnectInFlight;
+    }
+
+    this.tryConnectInFlight = this.tryConnectExistingInternal().finally(() => {
+      this.tryConnectInFlight = null;
+    });
+    return this.tryConnectInFlight;
   }
 
   async ensureConnected(): Promise<boolean> {
@@ -340,6 +394,16 @@ export class OverlayClient extends EventEmitter {
   }
 
   private async connectOrSpawnInternal(): Promise<boolean> {
+    if (this.tryConnectInFlight) {
+      const joined = await this.tryConnectInFlight;
+      if (joined) {
+        return !this.disposed;
+      }
+      if (this.disposed) {
+        return false;
+      }
+    }
+
     const existingSession = this.readLiveSession();
     if (existingSession) {
       const runtime = this.checkRuntimeAvailability();
@@ -350,6 +414,10 @@ export class OverlayClient extends EventEmitter {
       if (connected) {
         return true;
       }
+    }
+
+    if (this.disposed) {
+      return false;
     }
 
     const runtime = this.checkRuntimeAvailability();
@@ -368,13 +436,18 @@ export class OverlayClient extends EventEmitter {
       this.stateStore.getStateFilePath(),
     ];
 
-    const spawnState: { error: Error | null; exited: boolean } = {
+    const spawnState: {
+      error: Error | null;
+      exitCode: number | null;
+      exited: boolean;
+    } = {
       error: null,
+      exitCode: null,
       exited: false,
     };
 
     const useShell = process.platform === 'win32' && runtime.electronBin.toLowerCase().endsWith('.cmd');
-    const child = spawn(runtime.electronBin, args, {
+    const child = this.spawnImpl(runtime.electronBin, args, {
       cwd: runtime.overlayDir,
       detached: true,
       windowsHide: true,
@@ -385,12 +458,13 @@ export class OverlayClient extends EventEmitter {
     child.once('error', (err) => {
       spawnState.error = err;
     });
-    child.once('exit', () => {
+    child.once('exit', (code) => {
       spawnState.exited = true;
+      spawnState.exitCode = code;
     });
     child.unref();
 
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + this.spawnTimeoutMs;
     while (Date.now() < deadline && !this.disposed) {
       if (spawnState.error) {
         this.setStatus({
@@ -409,8 +483,8 @@ export class OverlayClient extends EventEmitter {
         }
       }
 
-      if (spawnState.exited) {
-        // Another instance might have won the startup lock and written overlay-session.json.
+      // Exit code 0 means a sibling overlay won the startup lock; keep polling until deadline.
+      if (spawnState.exited && spawnState.exitCode !== 0) {
         const fallbackSession = this.readLiveSession();
         if (fallbackSession) {
           const connected = await this.connectToSession(fallbackSession, runtime.overlayDir);
@@ -421,7 +495,11 @@ export class OverlayClient extends EventEmitter {
         break;
       }
 
-      await sleep(120);
+      await sleep(this.pollIntervalMs);
+    }
+
+    if (this.disposed) {
+      return false;
     }
 
     this.setStatus({
@@ -534,12 +612,12 @@ export class OverlayClient extends EventEmitter {
 
   dispose(): void {
     this.disposed = true;
+    for (const pending of Array.from(this.pendingSockets)) {
+      this.closeOrTerminateSocket(pending, 'VS Code window closed during handshake', true);
+    }
+    this.pendingSockets.clear();
     if (this.ws) {
-      try {
-        this.ws.close(1000, 'VS Code window closed');
-      } catch {
-        // Ignore close error during extension deactivation.
-      }
+      this.closeOrTerminateSocket(this.ws, 'VS Code window closed');
       this.ws = null;
     }
     this.removeAllListeners();

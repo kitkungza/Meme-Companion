@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
 import {
   BUILTIN_CATALOG,
   MAX_COMPANIONS,
   createDefaultCompanion,
   type CatalogItem,
 } from '@meme-companion/shared';
+import { OverlayClient } from '../src/overlayClient';
 import { resolveOverlayRuntime } from '../src/overlayDiscovery';
 import { StateStore } from '../src/stateStore';
 
@@ -305,6 +309,240 @@ test('StateStore caches Codex Pet catalog for 24 hours and invalidates expired c
     fs.writeFileSync(cacheFile, '{broken-json', 'utf8');
     assert.equal(store.loadCodexCache(), null);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function startMockOverlayServer(): Promise<{
+  wss: WebSocketServer;
+  port: number;
+  close: () => Promise<void>;
+}> {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((resolve, reject) => {
+    wss.once('listening', () => resolve());
+    wss.once('error', reject);
+  });
+  const addr = wss.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    wss,
+    port,
+    close: async () => {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch {
+          // Ignore terminate error.
+        }
+      }
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    },
+  };
+}
+
+test('OverlayClient coalesces concurrent tryConnectExisting() and ensureConnected() into one socket', async () => {
+  const dir = createTempDir('meme-client-coalesce-');
+  const server = await startMockOverlayServer();
+  let connectionCount = 0;
+
+  server.wss.on('connection', (ws: WebSocket) => {
+    connectionCount += 1;
+    setTimeout(() => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'hello',
+            session: { port: server.port, token: 'tok', pid: process.pid, startedAt: '' },
+            companions: [],
+          }),
+        );
+      }
+    }, 60);
+  });
+
+  const store = new StateStore(dir);
+  fs.writeFileSync(
+    store.getSessionFilePath(),
+    JSON.stringify({ port: server.port, token: 'tok', pid: process.pid, startedAt: '' }),
+    'utf8',
+  );
+
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+  });
+
+  try {
+    const results = await Promise.all([
+      client.tryConnectExisting(),
+      client.ensureConnected(),
+      client.tryConnectExisting(),
+    ]);
+    assert.deepEqual(results, [true, true, true]);
+    assert.equal(connectionCount, 1);
+    assert.equal(client.isConnected(), true);
+  } finally {
+    client.dispose();
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayClient.dispose() mid-handshake closes pending socket after open before hello arrives', async () => {
+  const dir = createTempDir('meme-client-dispose-');
+  const server = await startMockOverlayServer();
+  let serverClosed = false;
+  const clientSeenOnServer = new Promise<void>((resolve) => {
+    server.wss.on('connection', (ws: WebSocket) => {
+      ws.on('close', () => {
+        serverClosed = true;
+      });
+      // Intentionally do NOT send hello yet so handshake stays pending.
+      resolve();
+    });
+  });
+
+  const store = new StateStore(dir);
+  fs.writeFileSync(
+    store.getSessionFilePath(),
+    JSON.stringify({ port: server.port, token: 'tok', pid: process.pid, startedAt: '' }),
+    'utf8',
+  );
+
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+  });
+
+  try {
+    const connectPromise = client.tryConnectExisting();
+    await clientSeenOnServer;
+    // Let client WS 'open' fire so we specifically hit the post-open, pre-hello window.
+    await new Promise((r) => setTimeout(r, 40));
+
+    const startedDisposeAt = Date.now();
+    client.dispose();
+    const ok = await connectPromise;
+    const resolveElapsedMs = Date.now() - startedDisposeAt;
+    assert.equal(ok, false);
+    assert.equal(client.isConnected(), false);
+    assert.ok(
+      resolveElapsedMs < 500,
+      `Expected dispose() to abort handshake immediately (<500ms), took ${resolveElapsedMs}ms`,
+    );
+
+    // Wait briefly for TCP FIN / close frame propagation on localhost.
+    for (let i = 0; i < 20 && !serverClosed; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(serverClosed, true);
+  } finally {
+    client.dispose();
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayClient continues polling when spawned child exits with code 0 (lost startup lock)', async () => {
+  const dir = createTempDir('meme-client-lockrace-');
+  const server = await startMockOverlayServer();
+
+  server.wss.on('connection', (ws: WebSocket) => {
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        session: { port: server.port, token: 'tok', pid: process.pid, startedAt: '' },
+        companions: [],
+      }),
+    );
+  });
+
+  const store = new StateStore(dir);
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+    spawnTimeoutMs: 2500,
+    pollIntervalMs: 25,
+    resolveRuntimeImpl: () => ({
+      ok: true,
+      overlayDir: dir,
+      electronBin: 'electron.exe',
+      entryScript: path.join(dir, 'main.js'),
+      source: 'default-paths',
+    }),
+    spawnImpl: (() => {
+      const fakeChild = new EventEmitter() as EventEmitter & { unref: () => void };
+      fakeChild.unref = () => {};
+      // Child immediately loses startup lock and exits with code 0 before session file appears.
+      queueMicrotask(() => {
+        fakeChild.emit('exit', 0, null);
+      });
+      return fakeChild as unknown as ChildProcess;
+    }) as unknown as NonNullable<ConstructorParameters<typeof OverlayClient>[0]['spawnImpl']>,
+  });
+
+  // Winning sibling Electron writes overlay-session.json 120ms later.
+  const writerTimer = setTimeout(() => {
+    fs.writeFileSync(
+      store.getSessionFilePath(),
+      JSON.stringify({ port: server.port, token: 'tok', pid: process.pid, startedAt: '' }),
+      'utf8',
+    );
+  }, 120);
+
+  try {
+    const ok = await client.ensureConnected();
+    assert.equal(ok, true);
+    assert.equal(client.isConnected(), true);
+    assert.equal(client.getStatus().state, 'connected');
+  } finally {
+    clearTimeout(writerTimer);
+    client.dispose();
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayClient fails fast when spawned child exits with non-zero exit code', async () => {
+  const dir = createTempDir('meme-client-exit1-');
+  const store = new StateStore(dir);
+
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+    spawnTimeoutMs: 5000,
+    pollIntervalMs: 25,
+    resolveRuntimeImpl: () => ({
+      ok: true,
+      overlayDir: dir,
+      electronBin: 'electron.exe',
+      entryScript: path.join(dir, 'main.js'),
+      source: 'default-paths',
+    }),
+    spawnImpl: (() => {
+      const fakeChild = new EventEmitter() as EventEmitter & { unref: () => void };
+      fakeChild.unref = () => {};
+      setTimeout(() => {
+        fakeChild.emit('exit', 1, null);
+      }, 20);
+      return fakeChild as unknown as ChildProcess;
+    }) as unknown as NonNullable<ConstructorParameters<typeof OverlayClient>[0]['spawnImpl']>,
+  });
+
+  try {
+    const start = Date.now();
+    const ok = await client.ensureConnected();
+    const elapsed = Date.now() - start;
+    assert.equal(ok, false);
+    assert.equal(client.getStatus().state, 'error');
+    assert.ok(elapsed < 1000, `Expected fast fail on non-zero exit, took ${elapsed}ms`);
+  } finally {
+    client.dispose();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
