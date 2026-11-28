@@ -65,7 +65,7 @@
       if (!audioCtx) {
         audioCtx = new Ctx();
         masterGain = audioCtx.createGain();
-        masterGain.gain.value = 0.055;
+        masterGain.gain.value = 0.19;
         masterGain.connect(audioCtx.destination);
       }
       if (audioCtx.state === 'suspended') {
@@ -90,7 +90,7 @@
           return;
         }
         const now = ctx.currentTime;
-        masterGain.gain.setValueAtTime(0.055, now);
+        masterGain.gain.setValueAtTime(0.19, now);
         const osc = ctx.createOscillator();
         const env = ctx.createGain();
 
@@ -139,7 +139,7 @@
         return;
       }
       if (masterGain && audioCtx && audioCtx.state === 'running') {
-        masterGain.gain.setValueAtTime(0.055, audioCtx.currentTime);
+        masterGain.gain.setValueAtTime(0.19, audioCtx.currentTime);
       }
       const motif = MOTIFS[activeKey] || MOTIFS.bell;
       tick();

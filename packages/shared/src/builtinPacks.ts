@@ -5,7 +5,60 @@ import {
   type CatalogItem,
   type CharacterAsset,
   type CompanionInstance,
+  type SoundPresetId,
 } from './types';
+
+/** Ordered list of selectable meme sound presets for any companion. */
+export const SOUND_PRESETS: ReadonlyArray<{ id: SoundPresetId; label: string }> = [
+  { id: 'lalala', label: 'Lalala Meme ♪' },
+  { id: 'pipipi', label: 'Pipipi / Fei-Fei ⚡' },
+  { id: 'honk', label: 'Beep-Beep Honk 🚗' },
+  { id: 'boing', label: 'Cartoon Boing 🎈' },
+  { id: 'bongo', label: 'Bongo Tap 🥁' },
+  { id: 'oiia', label: 'OIIA Spin 🌀' },
+  { id: 'sparkle', label: 'Anime Sparkle ✨' },
+  { id: 'custom', label: 'Custom Audio 🎵' },
+];
+
+export const VALID_SOUND_PRESETS: ReadonlySet<SoundPresetId> = new Set(
+  SOUND_PRESETS.map((preset) => preset.id),
+);
+
+/** Picks a fun default sound preset based on companion name and asset type. */
+export function inferDefaultSoundPreset(name: string, asset: CharacterAsset): SoundPresetId {
+  if (asset.type === 'animated-image' && typeof asset.audioPath === 'string' && asset.audioPath.trim()) {
+    return 'custom';
+  }
+  if (asset.type === 'builtin-rig') {
+    if (asset.rigId === 'bongo-cat') {
+      return 'bongo';
+    }
+    if (asset.rigId === 'oiia-cat') {
+      return 'oiia';
+    }
+    if (asset.rigId === 'doro-chibi') {
+      return 'boing';
+    }
+    return 'lalala';
+  }
+  const lower = (name || '').toLowerCase();
+  if (/drive|car|honk|beep|vroom|bus|truck|wheel|drift/.test(lower)) {
+    return 'honk';
+  }
+  if (/bongo|drum|tap|slap/.test(lower)) {
+    return 'bongo';
+  }
+  if (/oiia|spin|kuru/.test(lower)) {
+    return 'oiia';
+  }
+  if (/pipi|fei|飞|飛|button|bang/.test(lower)) {
+    return 'pipipi';
+  }
+  if (/boing|bounce|jump|hop|doro/.test(lower)) {
+    return 'boing';
+  }
+  return 'lalala';
+}
 
 /** Ordered list of all six poses in the built-in Aemeath TikTok meme pack. */
 export const AEMEATH_POSES: ReadonlyArray<{
@@ -128,15 +181,23 @@ export function createDefaultCompanion(
   pos?: { x: number; y: number },
   name?: string,
 ): CompanionInstance {
+  const resolvedName = name ?? deriveCompanionName(asset);
+  const soundPreset = inferDefaultSoundPreset(resolvedName, asset);
+  const audioPath =
+    asset.type === 'animated-image' && typeof asset.audioPath === 'string' && asset.audioPath.trim()
+      ? asset.audioPath.trim()
+      : undefined;
   return {
     id,
-    name: name ?? deriveCompanionName(asset),
+    name: resolvedName,
     asset,
     x: pos?.x ?? 100,
     y: pos?.y ?? 100,
     size: SIZE_PX.medium,
     playMode: 'hover',
-    muted: true,
+    muted: false,
+    soundPreset,
+    ...(audioPath ? { audioPath } : {}),
     poseIndex: 0,
     visible: true,
   };

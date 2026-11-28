@@ -5,8 +5,10 @@ import {
   BUILTIN_CATALOG,
   MAX_COMPANIONS,
   SIZE_PX,
+  SOUND_PRESETS,
   createDefaultCompanion,
   getNextAemeathPose,
+  inferDefaultSoundPreset,
   type AemeathPoseId,
 } from '../src/index';
 
@@ -87,7 +89,8 @@ test('createDefaultCompanion uses default settings and honors optional pos and n
   const defaultCompanion = createDefaultCompanion(BUILTIN_CATALOG[0].asset, 'c1');
   assert.equal(defaultCompanion.id, 'c1');
   assert.equal(defaultCompanion.playMode, 'hover');
-  assert.equal(defaultCompanion.muted, true);
+  assert.equal(defaultCompanion.muted, false);
+  assert.equal(defaultCompanion.soundPreset, 'lalala');
   assert.equal(defaultCompanion.size, 180);
   assert.equal(defaultCompanion.visible, true);
   assert.equal(defaultCompanion.poseIndex, 0);
@@ -106,10 +109,40 @@ test('createDefaultCompanion uses default settings and honors optional pos and n
   assert.equal(customCompanion.y, 260);
   assert.equal(customCompanion.name, 'Desk Bongo');
   assert.equal(customCompanion.playMode, 'hover');
-  assert.equal(customCompanion.muted, true);
+  assert.equal(customCompanion.muted, false);
+  assert.equal(customCompanion.soundPreset, 'bongo');
   assert.equal(customCompanion.size, 180);
   assert.equal(customCompanion.visible, true);
   assert.equal(customCompanion.poseIndex, 0);
+});
+
+test('SOUND_PRESETS and inferDefaultSoundPreset match meme names and custom audio', () => {
+  assert.ok(SOUND_PRESETS.length >= 7);
+  assert.equal(
+    inferDefaultSoundPreset('AemeathDrive', {
+      type: 'animated-image',
+      imageUrl: 'https://cdn.7tv.app/emote/abc/4x.webp',
+      source: '7tv',
+    }),
+    'honk',
+  );
+  assert.equal(
+    inferDefaultSoundPreset('AemeathSmile', {
+      type: 'animated-image',
+      imageUrl: 'https://cdn.7tv.app/emote/abc/4x.webp',
+      source: '7tv',
+    }),
+    'lalala',
+  );
+  assert.equal(
+    inferDefaultSoundPreset('CustomClip', {
+      type: 'animated-image',
+      imageUrl: 'https://example.com/a.gif',
+      audioPath: 'C:/custom/lalala.mp3',
+      source: 'custom',
+    }),
+    'custom',
+  );
 });
 
 test('MAX_COMPANIONS and SIZE_PX match global constraints', () => {

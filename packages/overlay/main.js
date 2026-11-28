@@ -4,13 +4,16 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
-const { app, BrowserWindow, ipcMain, Menu, screen } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, screen } = require('electron');
 const { WebSocketServer, WebSocket } = require('ws');
 const {
   AEMEATH_POSES,
   MAX_COMPANIONS,
   SIZE_PX,
+  SOUND_PRESETS,
+  VALID_SOUND_PRESETS,
   ensureIpv4First,
+  inferDefaultSoundPreset,
 } = require('@meme-companion/shared');
 
 const { clampToDisplays } = require('./src/bounds');
@@ -144,15 +147,30 @@ function getWindowBoundsForCompanion(companion, displays) {
 function normalizeCompanion(raw, displays) {
   const size = clampSize(raw.size, SIZE_PX.medium);
   const bounds = getWindowBoundsForCompanion({ ...raw, size }, displays);
+  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Meme Companion';
+  const rawAudioPath =
+    typeof raw.audioPath === 'string' && raw.audioPath.trim()
+      ? raw.audioPath.trim()
+      : raw.asset && typeof raw.asset.audioPath === 'string' && raw.asset.audioPath.trim()
+        ? raw.asset.audioPath.trim()
+        : undefined;
+  const soundPreset =
+    typeof raw.soundPreset === 'string' && VALID_SOUND_PRESETS.has(raw.soundPreset)
+      ? raw.soundPreset
+      : rawAudioPath
+        ? 'custom'
+        : inferDefaultSoundPreset(name, raw.asset);
   return {
     id: raw.id.trim(),
-    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : 'Meme Companion',
+    name,
     asset: raw.asset,
     x: bounds.x,
     y: bounds.y,
     size,
     playMode: raw.playMode === 'always' ? 'always' : 'hover',
-    muted: typeof raw.muted === 'boolean' ? raw.muted : true,
+    muted: typeof raw.muted === 'boolean' ? raw.muted : false,
+    soundPreset,
+    ...(rawAudioPath ? { audioPath: rawAudioPath } : {}),
     poseIndex:
       typeof raw.poseIndex === 'number' && Number.isFinite(raw.poseIndex) && raw.poseIndex >= 0
         ? Math.floor(raw.poseIndex)
@@ -425,6 +443,24 @@ async function bootstrapOverlay() {
     if (typeof patch.muted === 'boolean') {
       companion.muted = patch.muted;
     }
+    if (typeof patch.soundPreset === 'string' && VALID_SOUND_PRESETS.has(patch.soundPreset)) {
+      companion.soundPreset = patch.soundPreset;
+    }
+    if (typeof patch.audioPath === 'string') {
+      const trimmedAudio = patch.audioPath.trim();
+      if (trimmedAudio) {
+        companion.audioPath = trimmedAudio;
+      } else {
+        delete companion.audioPath;
+        if (companion.asset && typeof companion.asset.audioPath === 'string') {
+          companion.asset = { ...companion.asset };
+          delete companion.asset.audioPath;
+        }
+        if (companion.soundPreset === 'custom') {
+          companion.soundPreset = inferDefaultSoundPreset(companion.name, companion.asset);
+        }
+      }
+    }
     if (typeof patch.visible === 'boolean') {
       companion.visible = patch.visible;
     }
@@ -530,7 +566,7 @@ async function bootstrapOverlay() {
       if (!asset) {
         continue;
       }
-      for (const candidate of [asset.imageUrl, asset.spritesheetUrl, asset.audioPath]) {
+      for (const candidate of [asset.imageUrl, asset.spritesheetUrl, asset.audioPath, comp.audioPath]) {
         if (typeof candidate !== 'string' || !candidate.trim()) {
           continue;
         }
@@ -769,7 +805,7 @@ async function bootstrapOverlay() {
     }
     // Renderers may update playback/geometry controls, not overwrite asset sources.
     const safePatch = {};
-    for (const key of ['playMode', 'muted', 'poseIndex', 'size', 'visible', 'x', 'y']) {
+    for (const key of ['playMode', 'muted', 'soundPreset', 'poseIndex', 'size', 'visible', 'x', 'y']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) {
         safePatch[key] = patch[key];
       }
@@ -839,6 +875,75 @@ async function bootstrapOverlay() {
       {
         label: companion.muted ? 'Unmute Sound' : 'Mute Sound',
         click: () => applyCompanionPatch(id, { muted: !companion.muted }),
+      },
+      {
+        label: 'Sound Effect',
+        submenu: [
+          ...SOUND_PRESETS.filter((preset) => preset.id !== 'custom').map((preset) => ({
+            label: preset.label,
+            type: 'radio',
+            checked: (companion.soundPreset || 'lalala') === preset.id,
+            click: () => applyCompanionPatch(id, { soundPreset: preset.id, muted: false }),
+          })),
+          ...(companion.audioPath || (companion.asset && companion.asset.audioPath)
+            ? [
+                {
+                  label: 'Custom Audio 🎵',
+                  type: 'radio',
+                  checked: companion.soundPreset === 'custom',
+                  click: () => applyCompanionPatch(id, { soundPreset: 'custom', muted: false }),
+                },
+              ]
+            : []),
+          { type: 'separator' },
+          {
+            label: 'Attach Custom Sound (.mp3 / .wav)...',
+            click: () => {
+              void dialog
+                .showOpenDialog({
+                  title: 'Attach Custom Sound Effect (.mp3, .wav, .ogg, .m4a)',
+                  properties: ['openFile'],
+                  filters: [{ name: 'Audio Files', extensions: ['mp3', 'wav', 'ogg', 'm4a'] }],
+                })
+                .then((res) => {
+                  if (res.canceled || !res.filePaths || res.filePaths.length === 0) {
+                    return;
+                  }
+                  const srcPath = res.filePaths[0];
+                  const customDir = stateFile
+                    ? path.join(path.dirname(stateFile), 'custom')
+                    : path.join(app.getPath('userData'), 'custom');
+                  fs.mkdirSync(customDir, { recursive: true });
+                  const ext = path.extname(srcPath).toLowerCase() || '.mp3';
+                  const safeBase = path
+                    .basename(srcPath, ext)
+                    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+                    .slice(0, 40) || 'sound';
+                  const destPath = path.join(
+                    customDir,
+                    `companion-audio-${safeBase}-${Date.now().toString(36)}${ext}`,
+                  );
+                  fs.copyFileSync(srcPath, destPath);
+                  applyCompanionPatch(id, {
+                    audioPath: destPath,
+                    soundPreset: 'custom',
+                    muted: false,
+                  });
+                })
+                .catch(() => {
+                  // Ignore file picker cancellation or copy error.
+                });
+            },
+          },
+          ...(companion.audioPath || (companion.asset && companion.asset.audioPath)
+            ? [
+                {
+                  label: 'Clear Custom Sound',
+                  click: () => applyCompanionPatch(id, { audioPath: '' }),
+                },
+              ]
+            : []),
+        ],
       },
       { type: 'separator' },
       {

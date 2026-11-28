@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 
 const { createInteractionController } = require('../renderer/interactionState');
 const { AEMEATH_POSES, EXTRA_RIG_META, createMemeRig } = require('../renderer/memeRigs');
+const { createSoundEngine, VALID_PRESETS } = require('../renderer/soundEngine');
 
 test('hover mode starts paused, plays on pointer enter, and pauses on pointer leave', () => {
   const ctrl = createInteractionController({ playMode: 'hover' });
@@ -391,5 +392,79 @@ test('doro-chibi preserves resting rotate(+-25) arm tilt in resetIdle', () => {
     rig.destroy();
   } finally {
     env.restore();
+  }
+});
+
+test('MemeSoundEngine plays click burst and hover synth when unmuted, stays silent when muted', () => {
+  assert.ok(VALID_PRESETS.has('lalala'));
+  assert.ok(VALID_PRESETS.has('honk'));
+  assert.ok(VALID_PRESETS.has('pipipi'));
+  assert.ok(VALID_PRESETS.has('custom'));
+
+  let startedOscs = 0;
+  class MockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.currentTime = 1.0;
+      this.destination = {};
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+    createGain() {
+      return {
+        gain: { value: 0, setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect() {},
+      };
+    }
+    createBiquadFilter() {
+      return {
+        type: 'lowpass',
+        frequency: { setValueAtTime() {} },
+        Q: { setValueAtTime() {} },
+        connect() {},
+      };
+    }
+    createOscillator() {
+      return {
+        type: 'sine',
+        frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+        connect() {},
+        start() {
+          startedOscs += 1;
+        },
+        stop() {},
+      };
+    }
+  }
+
+  const prevWindow = global.window;
+  global.window = { AudioContext: MockAudioContext };
+  try {
+    const engine = createSoundEngine({ preset: 'honk', muted: false });
+    engine.playClickBurst();
+    assert.ok(startedOscs >= 2, 'Expected honk click burst to schedule dual-tone oscillators');
+
+    const beforeMuted = startedOscs;
+    engine.setMuted(true);
+    engine.playClickBurst();
+    engine.setPlaying(true);
+    assert.equal(startedOscs, beforeMuted, 'Muted engine must not schedule oscillators');
+
+    engine.setMuted(false);
+    assert.ok(startedOscs > beforeMuted, 'Unmuting while playing should start synth loop immediately');
+
+    engine.setPreset('pipipi');
+    assert.equal(engine.getPreset(), 'pipipi');
+    engine.destroy();
+  } finally {
+    if (prevWindow === undefined) {
+      delete global.window;
+    } else {
+      global.window = prevWindow;
+    }
   }
 });

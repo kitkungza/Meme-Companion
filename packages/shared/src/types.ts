@@ -53,6 +53,17 @@ export type CharacterAsset =
       caption?: string;
     };
 
+/** Identifiers for built-in meme sound presets (plus `'custom'` for attached audio files). */
+export type SoundPresetId =
+  | 'lalala'
+  | 'pipipi'
+  | 'honk'
+  | 'boing'
+  | 'bongo'
+  | 'oiia'
+  | 'sparkle'
+  | 'custom';
+
 /** Runtime state for a single floating companion instance. */
 export interface CompanionInstance {
   id: string;
@@ -63,6 +74,8 @@ export interface CompanionInstance {
   size: number;
   playMode: PlayMode;
   muted: boolean;
+  soundPreset?: SoundPresetId;
+  audioPath?: string;
   poseIndex: number;
   visible: boolean;
 }

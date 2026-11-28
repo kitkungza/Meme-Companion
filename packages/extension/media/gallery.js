@@ -11,6 +11,16 @@
     customItems: [],
     overlayStatus: { state: 'disconnected' },
     presetTags: [],
+    soundPresets: [
+      { id: 'lalala', label: 'Lalala Meme ♪' },
+      { id: 'pipipi', label: 'Pipipi / Fei-Fei ⚡' },
+      { id: 'honk', label: 'Beep-Beep Honk 🚗' },
+      { id: 'boing', label: 'Cartoon Boing 🎈' },
+      { id: 'bongo', label: 'Bongo Tap 🥁' },
+      { id: 'oiia', label: 'OIIA Spin 🌀' },
+      { id: 'sparkle', label: 'Anime Sparkle ✨' },
+      { id: 'custom', label: 'Custom Audio 🎵' },
+    ],
     curatedSites: [],
     maxCompanions: 8,
     poseCycleMs: 2500,
@@ -406,7 +416,7 @@
       const muteBtn = document.createElement('button');
       muteBtn.type = 'button';
       muteBtn.className = `chip-ctrl-btn ${!comp.muted ? 'is-on' : ''}`;
-      muteBtn.textContent = comp.muted ? 'Muted' : 'Sound';
+      muteBtn.textContent = comp.muted ? 'Muted' : 'Sound ON';
       muteBtn.addEventListener('click', () => {
         vscode.postMessage({
           type: 'updateCompanion',
@@ -415,6 +425,61 @@
         });
       });
       controls.appendChild(muteBtn);
+
+      const hasCustomAudio = Boolean(
+        (typeof comp.audioPath === 'string' && comp.audioPath.trim()) ||
+          (comp.asset && typeof comp.asset.audioPath === 'string' && comp.asset.audioPath.trim()),
+      );
+      const soundSelect = document.createElement('select');
+      soundSelect.className = 'chip-sound-select';
+      soundSelect.title = 'Choose meme sound effect';
+      const activePreset = comp.soundPreset || (hasCustomAudio ? 'custom' : 'lalala');
+      for (const preset of state.soundPresets) {
+        if (preset.id === 'custom' && !hasCustomAudio) {
+          continue;
+        }
+        const opt = document.createElement('option');
+        opt.value = preset.id;
+        opt.textContent = preset.label;
+        if (preset.id === activePreset) {
+          opt.selected = true;
+        }
+        soundSelect.appendChild(opt);
+      }
+      soundSelect.addEventListener('change', () => {
+        vscode.postMessage({
+          type: 'updateCompanion',
+          id: comp.id,
+          patch: { soundPreset: soundSelect.value, muted: false },
+        });
+      });
+      controls.appendChild(soundSelect);
+
+      const audioBtn = document.createElement('button');
+      audioBtn.type = 'button';
+      audioBtn.className = `chip-ctrl-btn ${hasCustomAudio ? 'is-on' : ''}`;
+      audioBtn.textContent = hasCustomAudio ? 'Change MP3' : '+ MP3';
+      audioBtn.title = 'Attach a custom .mp3/.wav sound to this companion';
+      audioBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'pickCompanionAudio', id: comp.id });
+      });
+      controls.appendChild(audioBtn);
+
+      if (hasCustomAudio) {
+        const clearAudioBtn = document.createElement('button');
+        clearAudioBtn.type = 'button';
+        clearAudioBtn.className = 'chip-ctrl-btn';
+        clearAudioBtn.textContent = '× MP3';
+        clearAudioBtn.title = 'Remove custom audio and use built-in meme sound';
+        clearAudioBtn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'updateCompanion',
+            id: comp.id,
+            patch: { audioPath: '' },
+          });
+        });
+        controls.appendChild(clearAudioBtn);
+      }
 
       if (
         comp.asset &&
@@ -865,6 +930,9 @@
         state.customItems = msg.customItems || [];
         state.overlayStatus = msg.overlayStatus || { state: 'disconnected' };
         state.presetTags = msg.presetTags || [];
+        if (Array.isArray(msg.soundPresets) && msg.soundPresets.length > 0) {
+          state.soundPresets = msg.soundPresets;
+        }
         state.curatedSites = msg.curatedSites || [];
         state.maxCompanions = msg.maxCompanions || 8;
         state.poseCycleMs = msg.poseCycleMs || 2500;

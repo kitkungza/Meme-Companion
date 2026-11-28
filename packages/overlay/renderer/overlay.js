@@ -8,6 +8,7 @@
   const api = window.companionApi;
   const InteractionState = window.InteractionState;
   const MemeRigs = window.MemeRigs;
+  const MemeSoundEngine = window.MemeSoundEngine;
 
   const stageEl = document.getElementById('stage');
   const frameEl = document.getElementById('character-frame');
@@ -23,11 +24,21 @@
     dragThresholdPx: 4,
   });
 
+  const soundEngine = MemeSoundEngine
+    ? MemeSoundEngine.createSoundEngine({
+        fetchAudioDataUrl: api.fetchImageDataUrl,
+        preset: 'lalala',
+        muted: false,
+      })
+    : null;
+
   let currentCompanion = null;
   let currentAssetKey = null;
   let activePlayer = null;
   let lastInteractive = false;
   let currentPoseCycleMs = 2500;
+  let clickBurstTimer = null;
+  let clickBurstActive = false;
 
   let activePointerId = null;
   let startWinX = 0;
@@ -136,8 +147,68 @@
     stageEl.style.setProperty('--companion-size', `${clamped}px`);
   }
 
+  function getDefaultRigSoundPreset(asset) {
+    if (!asset || asset.type !== 'builtin-rig') {
+      return 'lalala';
+    }
+    if (asset.rigId === 'bongo-cat') {
+      return 'bongo';
+    }
+    if (asset.rigId === 'oiia-cat') {
+      return 'oiia';
+    }
+    if (asset.rigId === 'doro-chibi') {
+      return 'boing';
+    }
+    return 'lalala';
+  }
+
+  function resolveEffectiveAudioPath(companion) {
+    if (!companion) {
+      return '';
+    }
+    if (typeof companion.audioPath === 'string' && companion.audioPath.trim()) {
+      return companion.audioPath.trim();
+    }
+    if (companion.asset && typeof companion.asset.audioPath === 'string' && companion.asset.audioPath.trim()) {
+      return companion.asset.audioPath.trim();
+    }
+    return '';
+  }
+
+  function isRigUsingOwnSynth(companion) {
+    if (!companion || !companion.asset || companion.asset.type !== 'builtin-rig') {
+      return false;
+    }
+    if (resolveEffectiveAudioPath(companion)) {
+      return false;
+    }
+    const preset = companion.soundPreset;
+    if (!preset) {
+      return true;
+    }
+    return preset === getDefaultRigSoundPreset(companion.asset);
+  }
+
+  function syncSoundEngine(companion, playing) {
+    if (!soundEngine || !companion) {
+      return;
+    }
+    const audioPath = resolveEffectiveAudioPath(companion);
+    const rigOwnsSynth = isRigUsingOwnSynth(companion);
+    const preset = companion.soundPreset || (audioPath ? 'custom' : getDefaultRigSoundPreset(companion.asset));
+    soundEngine.setPreset(preset);
+    soundEngine.setCustomAudioPath(audioPath);
+    soundEngine.setMuted(Boolean(companion.muted));
+    soundEngine.setSuppressed(rigOwnsSynth);
+    soundEngine.setPlaying(Boolean(playing));
+    if (activePlayer && typeof activePlayer.setMuted === 'function') {
+      activePlayer.setMuted(rigOwnsSynth ? Boolean(companion.muted) : true);
+    }
+  }
+
   function syncPlayingState(playing) {
-    const boolPlaying = Boolean(playing);
+    const boolPlaying = Boolean(playing) || clickBurstActive;
     stageEl.classList.toggle('is-playing', boolPlaying);
     if (activePlayer && typeof activePlayer.setPlaying === 'function') {
       activePlayer.setPlaying(boolPlaying);
@@ -145,6 +216,26 @@
     if (activePlayer && typeof activePlayer.getCaption === 'function') {
       updateCaption(activePlayer.getCaption());
     }
+    if (currentCompanion) {
+      syncSoundEngine(currentCompanion, boolPlaying);
+    }
+  }
+
+  function triggerClickBurst() {
+    clickBurstActive = true;
+    if (clickBurstTimer !== null) {
+      clearTimeout(clickBurstTimer);
+    }
+    if (soundEngine && currentCompanion) {
+      syncSoundEngine(currentCompanion, true);
+      soundEngine.playClickBurst();
+    }
+    syncPlayingState(true);
+    clickBurstTimer = setTimeout(() => {
+      clickBurstTimer = null;
+      clickBurstActive = false;
+      syncPlayingState(controller.isPlaying());
+    }, 1400);
   }
 
   function triggerClickPop() {
@@ -224,26 +315,8 @@
 
     let destroyed = false;
     let playing = false;
-    let muted = Boolean(companion.muted);
     let cachedDataUrl = null;
     let frameReady = false;
-    let audioEl = null;
-
-    function syncAudio() {
-      if (!audioEl) {
-        return;
-      }
-      if (playing && !muted) {
-        audioEl.play().catch(() => {});
-      } else {
-        audioEl.pause();
-        try {
-          audioEl.currentTime = 0;
-        } catch {
-          // Ignore seek errors before audio metadata loads.
-        }
-      }
-    }
 
     function applyPlayVisual() {
       if (destroyed) {
@@ -270,7 +343,6 @@
         liveImg.style.display = 'none';
         liveImg.removeAttribute('src');
       }
-      syncAudio();
     }
 
     api
@@ -319,32 +391,12 @@
         }
       });
 
-    if (typeof asset.audioPath === 'string' && asset.audioPath.trim().length > 0) {
-      api
-        .fetchImageDataUrl(asset.audioPath)
-        .then((res) => {
-          if (destroyed || !res || !res.ok || !res.dataUrl) {
-            return;
-          }
-          audioEl = new Audio(res.dataUrl);
-          audioEl.loop = true;
-          audioEl.volume = 0.5;
-          syncAudio();
-        })
-        .catch(() => {
-          // Optional audio failures do not block visual rendering.
-        });
-    }
-
     return {
       setPlaying(nextPlaying) {
         playing = Boolean(nextPlaying);
         applyPlayVisual();
       },
-      setMuted(nextMuted) {
-        muted = Boolean(nextMuted);
-        syncAudio();
-      },
+      setMuted() {},
       setPoseIndex() {},
       nextPose() {
         return 0;
@@ -356,11 +408,6 @@
         destroyed = true;
         liveImg.onload = null;
         liveImg.removeAttribute('src');
-        if (audioEl) {
-          audioEl.pause();
-          audioEl.removeAttribute('src');
-          audioEl = null;
-        }
         assetHostEl.innerHTML = '';
       },
     };
@@ -537,7 +584,7 @@
     return MemeRigs.createMemeRig(assetHostEl, asset.rigId || 'aemeath-lalala', {
       lockedPoseId: asset.lockedPoseId,
       poseIndex: companion.poseIndex,
-      muted: companion.muted,
+      muted: isRigUsingOwnSynth(companion) ? companion.muted : true,
       cycleMs: currentPoseCycleMs,
       caption: asset.caption,
       onPoseChange: (_idx, pose) => {
@@ -554,7 +601,7 @@
     }
     switch (asset.type) {
       case 'animated-image':
-        return `img:${asset.imageUrl || ''}:${asset.audioPath || ''}:${asset.caption || ''}`;
+        return `img:${asset.imageUrl || ''}:${asset.caption || ''}`;
       case 'codex-spritesheet':
         return `sheet:${asset.slug || ''}:${asset.spritesheetUrl || ''}:${asset.petJsonUrl || ''}:${asset.caption || ''}`;
       case 'builtin-rig':
@@ -606,6 +653,16 @@
 
     const playRes = controller.setPlayMode(companion.playMode === 'always' ? 'always' : 'hover');
     syncPlayingState(playRes.playing);
+
+    if (
+      prevCompanion &&
+      soundEngine &&
+      !companion.muted &&
+      (prevCompanion.soundPreset !== companion.soundPreset ||
+        prevCompanion.audioPath !== companion.audioPath)
+    ) {
+      soundEngine.playClickBurst();
+    }
   }
 
   function handleHoverMove(e) {
@@ -747,6 +804,7 @@
       api.reportMoved(finalX, finalY);
     } else if (upRes.clicked) {
       triggerClickPop();
+      triggerClickBurst();
       if (
         currentCompanion &&
         currentCompanion.asset &&
@@ -841,6 +899,13 @@
     if (wheelSyncTimer !== null) {
       clearTimeout(wheelSyncTimer);
       wheelSyncTimer = null;
+    }
+    if (clickBurstTimer !== null) {
+      clearTimeout(clickBurstTimer);
+      clickBurstTimer = null;
+    }
+    if (soundEngine && typeof soundEngine.destroy === 'function') {
+      soundEngine.destroy();
     }
     if (activePlayer && typeof activePlayer.destroy === 'function') {
       activePlayer.destroy();

@@ -6,6 +6,8 @@ import {
   BUILTIN_CATALOG,
   MAX_COMPANIONS,
   SEVEN_TV_PRESET_TAGS,
+  SOUND_PRESETS,
+  VALID_SOUND_PRESETS,
   createDefaultCompanion,
   fetchCodexPets,
   filterCodexPets,
@@ -13,6 +15,7 @@ import {
   searchSevenTvEmotes,
   type CatalogItem,
   type CompanionInstance,
+  type SoundPresetId,
 } from '@meme-companion/shared';
 import type { OverlayClient, OverlayStatus } from './overlayClient';
 import type { StateStore } from './stateStore';
@@ -96,6 +99,7 @@ function computeStaggeredPosition(existing: CompanionInstance[]): { x: number; y
 
 function sanitizeOverlayPatch(
   raw: unknown,
+  customAssetsDir?: string,
 ): Partial<Omit<CompanionInstance, 'id'>> {
   if (!raw || typeof raw !== 'object') {
     return {};
@@ -107,6 +111,25 @@ function sanitizeOverlayPatch(
   }
   if (typeof obj.muted === 'boolean') {
     patch.muted = obj.muted;
+  }
+  if (typeof obj.soundPreset === 'string' && VALID_SOUND_PRESETS.has(obj.soundPreset as SoundPresetId)) {
+    patch.soundPreset = obj.soundPreset as SoundPresetId;
+  }
+  if (typeof obj.audioPath === 'string') {
+    const trimmed = obj.audioPath.trim();
+    if (trimmed === '') {
+      patch.audioPath = '';
+    } else if (customAssetsDir) {
+      const resolvedDir = path.resolve(customAssetsDir);
+      const resolvedFile = path.resolve(trimmed);
+      const rel = path.relative(
+        process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir,
+        process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile,
+      );
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        patch.audioPath = resolvedFile;
+      }
+    }
   }
   if (typeof obj.visible === 'boolean') {
     patch.visible = obj.visible;
@@ -259,6 +282,7 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
       customItems,
       overlayStatus: this.overlayClient.refreshRuntimeStatus(),
       presetTags: SEVEN_TV_PRESET_TAGS,
+      soundPresets: SOUND_PRESETS,
       curatedSites: CURATED_SITE_LINKS,
       maxCompanions: MAX_COMPANIONS,
       poseCycleMs: this.getPoseCycleMs(),
@@ -300,9 +324,43 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
         if (typeof msg.id !== 'string') {
           return;
         }
-        const patch = sanitizeOverlayPatch(msg.patch);
+        const patch = sanitizeOverlayPatch(msg.patch, this.stateStore.getCustomAssetsDir());
         await this.overlayClient.updateCompanion(msg.id, patch);
         this.notifyStateChanged();
+        break;
+      }
+
+      case 'pickCompanionAudio': {
+        if (typeof msg.id !== 'string') {
+          return;
+        }
+        const picked = await vscode.window.showOpenDialog({
+          title: 'Attach Custom Sound Effect (.mp3, .wav, .ogg, .m4a)',
+          canSelectFiles: true,
+          canSelectFolders: false,
+          canSelectMany: false,
+          filters: {
+            'Audio Files': ['mp3', 'wav', 'ogg', 'm4a'],
+          },
+        });
+        if (!picked || picked.length === 0) {
+          return;
+        }
+        try {
+          const copiedPath = this.stateStore.importLocalAsset(picked[0].fsPath, 'companion-audio');
+          await this.overlayClient.updateCompanion(msg.id, {
+            audioPath: copiedPath,
+            soundPreset: 'custom',
+            muted: false,
+          });
+          this.notifyStateChanged();
+          await this.postToast('info', `Attached sound "${path.basename(picked[0].fsPath)}"!`);
+        } catch (err) {
+          await this.postToast(
+            'error',
+            err instanceof Error ? err.message : 'Failed to attach audio file.',
+          );
+        }
         break;
       }
 

@@ -308,6 +308,18 @@ input:focus-visible {
   border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.3));
 }
 
+.chip-sound-select {
+  height: 21px;
+  max-width: 126px;
+  padding: 0 5px;
+  font-size: 10px;
+  border-radius: 4px;
+  border: 1px solid var(--vscode-dropdown-border, rgba(128, 128, 128, 0.35));
+  background: var(--vscode-dropdown-background, var(--vscode-input-background));
+  color: var(--vscode-dropdown-foreground, var(--vscode-foreground));
+  cursor: pointer;
+}
+
 .active-chip-top {
   display: flex;
   align-items: center;
