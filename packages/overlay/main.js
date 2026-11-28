@@ -211,16 +211,11 @@ async function bootstrapOverlay() {
     return;
   }
 
-  const existingSession = readLiveSession(sessionFile);
-  if (existingSession && existingSession.pid !== process.pid) {
-    startupLock.release();
-    app.exit(0);
-    return;
-  }
-
   let wss = null;
   let idleController = null;
   let shuttingDown = false;
+  let sessionInfo = null;
+  let shouldExitExisting = false;
 
   const token = crypto.randomBytes(32).toString('hex');
   const companions = new Map();
@@ -348,10 +343,19 @@ async function bootstrapOverlay() {
     });
 
     win.on('closed', () => {
-      windowsById.delete(companion.id);
-      windowIdToCompanionId.delete(winId);
+      if (windowsById.get(companion.id) === win) {
+        windowsById.delete(companion.id);
+      }
+      if (windowIdToCompanionId.get(winId) === companion.id) {
+        windowIdToCompanionId.delete(winId);
+      }
       const intentional = closingWindowIds.delete(winId);
-      if (!intentional && !shuttingDown && companions.has(companion.id)) {
+      if (
+        !intentional &&
+        !shuttingDown &&
+        !windowsById.has(companion.id) &&
+        companions.has(companion.id)
+      ) {
         companions.delete(companion.id);
         persistState();
         broadcastEvent({ type: 'closed', id: companion.id });
@@ -589,6 +593,68 @@ async function bootstrapOverlay() {
     }
   };
 
+  try {
+    const existingSession = readLiveSession(sessionFile);
+    if (existingSession && existingSession.pid !== process.pid) {
+      shouldExitExisting = true;
+    } else {
+      // Restore saved companions before opening WS server so initial hello has canonical state.
+      const savedCompanions = loadStateCompanions(stateFile, screen.getAllDisplays());
+      for (const comp of savedCompanions) {
+        companions.set(comp.id, comp);
+      }
+
+      idleController = createIdleShutdownController(args.idleExitMs, () => {
+        performShutdown();
+      });
+
+      // Start localhost-only WebSocket server on dynamic port 0.
+      wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+      await new Promise((resolve, reject) => {
+        const onListening = () => {
+          wss.off('error', onStartupError);
+          resolve();
+        };
+        const onStartupError = (err) => {
+          wss.off('listening', onListening);
+          reject(err);
+        };
+        wss.once('listening', onListening);
+        wss.once('error', onStartupError);
+      });
+
+      wss.on('error', (err) => {
+        console.error('[meme-companion-overlay] WebSocket server error:', err);
+      });
+
+      const addr = wss.address();
+      sessionInfo = {
+        port: addr.port,
+        token,
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      };
+
+      writeSessionFile(sessionFile, sessionInfo);
+    }
+  } catch (err) {
+    if (wss) {
+      try {
+        wss.close();
+      } catch {
+        // Ignore close error on failed startup.
+      }
+    }
+    throw err;
+  } finally {
+    startupLock.release();
+  }
+
+  if (shouldExitExisting) {
+    app.exit(0);
+    return;
+  }
+
   screen.on('display-added', handleDisplayChange);
   screen.on('display-removed', handleDisplayChange);
   screen.on('display-metrics-changed', handleDisplayChange);
@@ -751,18 +817,26 @@ async function bootstrapOverlay() {
     menu.popup({ window: win });
   });
 
-  ipcMain.handle('companion:fetch-image-data-url', async (_event, rawUrl) => {
+  ipcMain.handle('companion:fetch-image-data-url', async (event, rawUrl) => {
+    const ctx = resolveSenderCompanion(event);
+    if (!ctx) {
+      return { ok: false, error: 'Unauthorized IPC sender' };
+    }
     return fetchMediaDataUrl(rawUrl, {
       cache: mediaCache,
       allowedDirs: [
-        path.dirname(stateFile),
+        path.join(path.dirname(stateFile), 'custom'),
         path.join(__dirname, 'renderer'),
       ],
       allowedPaths: collectAllowedAssetPaths(),
     });
   });
 
-  ipcMain.handle('companion:fetch-json', async (_event, rawUrl) => {
+  ipcMain.handle('companion:fetch-json', async (event, rawUrl) => {
+    const ctx = resolveSenderCompanion(event);
+    if (!ctx) {
+      return { ok: false, error: 'Unauthorized IPC sender' };
+    }
     const parsed = typeof rawUrl === 'string' ? parseHttpUrl(rawUrl) : null;
     if (!parsed) {
       return { ok: false, error: 'Only http/https URLs are allowed for JSON metadata' };
@@ -783,41 +857,13 @@ async function bootstrapOverlay() {
     }
   });
 
-  ipcMain.on('companion:open-gallery', () => {
+  ipcMain.on('companion:open-gallery', (event) => {
+    const ctx = resolveSenderCompanion(event);
+    if (!ctx) {
+      return;
+    }
     broadcastEvent({ type: 'open-gallery' });
   });
-
-  // Restore saved companions before opening WS server so initial hello has canonical state.
-  const savedCompanions = loadStateCompanions(stateFile, screen.getAllDisplays());
-  for (const comp of savedCompanions) {
-    companions.set(comp.id, comp);
-  }
-
-  idleController = createIdleShutdownController(args.idleExitMs, () => {
-    performShutdown();
-  });
-
-  // Start localhost-only WebSocket server on dynamic port 0.
-  let sessionInfo;
-  try {
-    wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-    await new Promise((resolve, reject) => {
-      wss.once('listening', resolve);
-      wss.once('error', reject);
-    });
-
-    const addr = wss.address();
-    sessionInfo = {
-      port: addr.port,
-      token,
-      pid: process.pid,
-      startedAt: new Date().toISOString(),
-    };
-
-    writeSessionFile(sessionFile, sessionInfo);
-  } finally {
-    startupLock.release();
-  }
 
   // Create windows for any saved companions on disk.
   for (const comp of companions.values()) {
@@ -825,6 +871,11 @@ async function bootstrapOverlay() {
   }
 
   wss.on('connection', (ws, req) => {
+    let onSocketError = () => {};
+    ws.on('error', (err) => {
+      onSocketError(err);
+    });
+
     let providedToken = '';
     try {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
@@ -860,8 +911,8 @@ async function bootstrapOverlay() {
       }
     };
 
+    onSocketError = handleDisconnect;
     ws.on('close', handleDisconnect);
-    ws.on('error', handleDisconnect);
 
     ws.on('message', (rawMessage) => {
       let cmd;

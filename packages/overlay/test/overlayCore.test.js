@@ -176,6 +176,10 @@ test('fetchMediaDataUrl supports data URLs, remote HTTP fetches with cache, auth
     const gifBytes = Buffer.from('GIF89a\x01\x00\x01\x00', 'binary');
     fs.writeFileSync(sampleGifPath, gifBytes);
 
+    // Sibling image in stateDir (outside custom/) must be rejected unless explicitly whitelisted
+    const stateDirImgPath = path.join(dir, 'sibling.png');
+    fs.writeFileSync(stateDirImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
     const outsideSecretPath = path.join(outsideDir, 'secret.txt');
     fs.writeFileSync(outsideSecretPath, 'secret', 'utf8');
     const outsideImgPath = path.join(outsideDir, 'outside.png');
@@ -192,27 +196,29 @@ test('fetchMediaDataUrl supports data URLs, remote HTTP fetches with cache, auth
     const badData = await fetchMediaDataUrl('data:text/html;base64,PGgxPkhlbGxvPC9oMT4=');
     assert.equal(badData.ok, false);
 
-    // Local file inside allowed directory (both path and file:// URL)
-    const localFromPath = await fetchMediaDataUrl(sampleGifPath, { allowedDirs: [dir] });
+    // Local file inside custom/ allowed directory (both path and file:// URL)
+    const localFromPath = await fetchMediaDataUrl(sampleGifPath, { allowedDirs: [customDir] });
     assert.equal(localFromPath.ok, true);
     assert.equal(localFromPath.contentType, 'image/gif');
     assert.equal(localFromPath.dataUrl, `data:image/gif;base64,${gifBytes.toString('base64')}`);
 
     const localFromFileUrl = await fetchMediaDataUrl(pathToFileURL(sampleGifPath).href, {
-      allowedDirs: [dir],
+      allowedDirs: [customDir],
     });
     assert.equal(localFromFileUrl.ok, true);
     assert.equal(localFromFileUrl.dataUrl, localFromPath.dataUrl);
 
-    // Reject local files outside allowed directories/paths
-    const blockedOutside = await fetchMediaDataUrl(outsideImgPath, { allowedDirs: [dir] });
+    // Reject local files in parent stateDir outside custom/ and outside directories
+    const blockedStateSibling = await fetchMediaDataUrl(stateDirImgPath, { allowedDirs: [customDir] });
+    assert.equal(blockedStateSibling.ok, false);
+    const blockedOutside = await fetchMediaDataUrl(outsideImgPath, { allowedDirs: [customDir] });
     assert.equal(blockedOutside.ok, false);
     const blockedText = await fetchMediaDataUrl(outsideSecretPath, { allowedDirs: [outsideDir] });
     assert.equal(blockedText.ok, false);
 
     // Explicitly whitelisted companion path outside allowedDirs works
     const allowedExplicit = await fetchMediaDataUrl(outsideImgPath, {
-      allowedDirs: [dir],
+      allowedDirs: [customDir],
       allowedPaths: [outsideImgPath],
     });
     assert.equal(allowedExplicit.ok, true);
