@@ -1,0 +1,107 @@
+{
+  "name": "vscode-meme-companion",
+  "displayName": "Meme Companion",
+  "description": "Floating hover-to-play anime & meme desktop companions for VS Code (Aemeath 6-pose pack, 7TV emotes, Codex Pet gallery, and custom GIF/WebP/audio).",
+  "version": "0.1.0",
+  "publisher": "meme-companion",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "meme",
+    "companion",
+    "aemeath",
+    "7tv",
+    "codex-pet",
+    "chibi",
+    "overlay"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "memeCompanion",
+          "title": "Meme Companion",
+          "icon": "media/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "memeCompanion": [
+        {
+          "type": "webview",
+          "id": "memeCompanion.galleryView",
+          "name": "Character Gallery"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "memeCompanion.openGallery",
+        "title": "Meme Companion: Open Character Gallery"
+      },
+      {
+        "command": "memeCompanion.summonDefault",
+        "title": "Meme Companion: Summon Aemeath (6-Pose Pack)"
+      },
+      {
+        "command": "memeCompanion.toggleAllVisibility",
+        "title": "Meme Companion: Toggle All Companions Visibility"
+      },
+      {
+        "command": "memeCompanion.hideAll",
+        "title": "Meme Companion: Hide All Companions"
+      },
+      {
+        "command": "memeCompanion.stopOverlay",
+        "title": "Meme Companion: Stop Floating Overlay"
+      }
+    ],
+    "configuration": {
+      "title": "Meme Companion",
+      "properties": {
+        "memeCompanion.overlayPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the @meme-companion/overlay directory when running outside the workspace."
+        },
+        "memeCompanion.poseCycleMs": {
+          "type": "number",
+          "default": 2500,
+          "minimum": 500,
+          "maximum": 30000,
+          "description": "Pose cycle interval in milliseconds for multi-pose companions."
+        },
+        "memeCompanion.autoRestore": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically reconnect and restore saved floating companions when VS Code starts."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test \"dist/test/*.test.js\"",
+    "package:vsix": "npm run build && npx vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@meme-companion/shared": "0.1.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.90.0",
+    "@types/ws": "^8.5.13",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.24.2"
+  }
+}
