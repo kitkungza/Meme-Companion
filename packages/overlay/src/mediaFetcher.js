@@ -23,6 +23,7 @@ const EXT_MIME_MAP = {
 
 const DATA_URL_RE = /^data:((?:image|audio)\/[a-zA-Z0-9.+-]+)(?:;[a-zA-Z0-9=+-]+)*,([\s\S]+)$/;
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+const DEFAULT_JSON_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 64;
 
 function normalizeForCompare(targetPath) {
@@ -94,6 +95,109 @@ function isMediaContentType(contentType) {
   return contentType.startsWith('image/') || contentType.startsWith('audio/');
 }
 
+async function readResponseBufferWithLimit(response, maxBytes, label = 'Payload') {
+  const contentLengthHeader = response.headers && typeof response.headers.get === 'function'
+    ? response.headers.get('content-length')
+    : null;
+  if (contentLengthHeader) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      if (response.body && typeof response.body.cancel === 'function') {
+        await response.body.cancel().catch(() => {});
+      }
+      throw new Error(`${label} exceeds max allowed size (${maxBytes} bytes)`);
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value) {
+          continue;
+        }
+        const chunk = Buffer.isBuffer(value)
+          ? value
+          : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`${label} exceeds max allowed size (${maxBytes} bytes)`);
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, totalBytes);
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  if (arrayBuffer.byteLength > maxBytes) {
+    throw new Error(`${label} exceeds max allowed size (${maxBytes} bytes)`);
+  }
+  return Buffer.from(arrayBuffer);
+}
+
+/**
+ * Fetches JSON metadata from an http(s) URL while enforcing a streaming byte limit.
+ */
+async function fetchJsonWithLimit(rawUrl, options = {}) {
+  const parsed = typeof rawUrl === 'string' ? parseHttpUrl(rawUrl) : null;
+  if (!parsed) {
+    return { ok: false, error: 'Only http/https URLs are allowed for JSON metadata' };
+  }
+
+  const maxBytes =
+    Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : DEFAULT_JSON_MAX_BYTES;
+
+  try {
+    const response = await fetchWithTimeout(
+      parsed.toString(),
+      { method: 'GET', headers: { accept: 'application/json' } },
+      options.timeoutMs ?? 8000,
+      options.fetchImpl ?? globalThis.fetch,
+    );
+
+    const buffer = await readResponseBufferWithLimit(response, maxBytes, 'Metadata JSON');
+    const bodyText = buffer.toString('utf8');
+
+    if (!response.ok) {
+      const snippet = bodyText.replace(/\s+/g, ' ').trim().slice(0, 120);
+      const detail = snippet ? ` (${snippet})` : '';
+      return {
+        ok: false,
+        error: `Metadata JSON request failed with HTTP ${response.status}${detail}`,
+      };
+    }
+
+    let data;
+    try {
+      data = JSON.parse(bodyText);
+    } catch {
+      return {
+        ok: false,
+        error: 'Metadata JSON returned a non-JSON response (expected JSON)',
+      };
+    }
+
+    return { ok: true, data };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 /**
  * Converts a remote http(s) URL, authorized local image/audio path (`file://` or absolute path),
  * or safe `data:image/*` / `data:audio/*` URL into a renderer-safe `data:` URL.
@@ -137,6 +241,9 @@ async function fetchMediaDataUrl(rawUrl, options = {}) {
       );
 
       if (!response.ok) {
+        if (response.body && typeof response.body.cancel === 'function') {
+          await response.body.cancel().catch(() => {});
+        }
         return {
           ok: false,
           error: `Media request failed with HTTP ${response.status} for ${cacheKey}`,
@@ -150,21 +257,17 @@ async function fetchMediaDataUrl(rawUrl, options = {}) {
       }
 
       if (!isMediaContentType(contentType)) {
+        if (response.body && typeof response.body.cancel === 'function') {
+          await response.body.cancel().catch(() => {});
+        }
         return {
           ok: false,
           error: `Unsupported remote content-type "${rawCt || 'unknown'}" for ${cacheKey}`,
         };
       }
 
-      const arrayBuffer = await response.arrayBuffer();
-      if (arrayBuffer.byteLength > maxBytes) {
-        return {
-          ok: false,
-          error: `Media payload exceeds max allowed size (${maxBytes} bytes)`,
-        };
-      }
-
-      const base64 = Buffer.from(arrayBuffer).toString('base64');
+      const buffer = await readResponseBufferWithLimit(response, maxBytes, 'Media payload');
+      const base64 = buffer.toString('base64');
       const result = {
         ok: true,
         dataUrl: `data:${contentType};base64,${base64}`,
@@ -231,5 +334,7 @@ async function fetchMediaDataUrl(rawUrl, options = {}) {
 
 module.exports = {
   fetchMediaDataUrl,
+  fetchJsonWithLimit,
+  readResponseBufferWithLimit,
   inferMimeFromPath,
 };

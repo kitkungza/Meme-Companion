@@ -66,11 +66,26 @@ function tryOpenLockFile(lockPath) {
   };
 }
 
+function readLockPid(lockPath) {
+  const raw = fs.readFileSync(lockPath, 'utf8');
+  const parsed = JSON.parse(raw);
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    Number.isInteger(parsed.pid) &&
+    parsed.pid > 0
+  ) {
+    return parsed.pid;
+  }
+  return null;
+}
+
 /**
  * Acquires an exclusive startup lock file to serialize simultaneous overlay launches.
- * Recovers locks older than `staleMs` once; returns `null` if actively held.
+ * Recovers locks held by a dead PID immediately, or older than `staleMs`; returns `null` if actively held.
  */
-function acquireStartupLock(lockPath, staleMs = 15000) {
+function acquireStartupLock(lockPath, staleMs = 15000, pidChecker = isPidAlive) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
 
   try {
@@ -81,9 +96,12 @@ function acquireStartupLock(lockPath, staleMs = 15000) {
     }
   }
 
-  let stat;
+  let deadPid = false;
   try {
-    stat = fs.statSync(lockPath);
+    const ownerPid = readLockPid(lockPath);
+    if (ownerPid !== null && !pidChecker(ownerPid)) {
+      deadPid = true;
+    }
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       try {
@@ -95,12 +113,31 @@ function acquireStartupLock(lockPath, staleMs = 15000) {
         throw retryErr;
       }
     }
-    return null;
+    // Non-JSON or partially written lock: fall back to mtimeMs staleness check.
   }
 
-  const effectiveStaleMs = Number.isFinite(staleMs) && staleMs >= 0 ? staleMs : 15000;
-  if (Date.now() - stat.mtimeMs <= effectiveStaleMs) {
-    return null;
+  if (!deadPid) {
+    let stat;
+    try {
+      stat = fs.statSync(lockPath);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        try {
+          return tryOpenLockFile(lockPath);
+        } catch (retryErr) {
+          if (retryErr && retryErr.code === 'EEXIST') {
+            return null;
+          }
+          throw retryErr;
+        }
+      }
+      return null;
+    }
+
+    const effectiveStaleMs = Number.isFinite(staleMs) && staleMs >= 0 ? staleMs : 15000;
+    if (Date.now() - stat.mtimeMs <= effectiveStaleMs) {
+      return null;
+    }
   }
 
   try {

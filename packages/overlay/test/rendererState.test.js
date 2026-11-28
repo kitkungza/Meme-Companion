@@ -349,3 +349,47 @@ test('synth controller skips scheduling oscillators while AudioContext is suspen
     env.restore();
   }
 });
+
+test('aemeath-lalala supports initial cycleMs and dynamic setCycleMs updates while playing', async () => {
+  const env = createMockRigEnv(null);
+  try {
+    const poseChanges = [];
+    const rig = createMemeRig(env.container, 'aemeath-lalala', {
+      muted: true,
+      cycleMs: 600,
+      onPoseChange: (idx) => poseChanges.push(idx),
+    });
+
+    rig.setPlaying(true);
+    assert.equal(rig.getPoseIndex(), 0);
+
+    // Update cycle interval dynamically while playing to 400ms
+    rig.setCycleMs(400);
+    await new Promise((r) => setTimeout(r, 520));
+    assert.ok(poseChanges.length >= 1, 'Expected pose to cycle at updated 400ms interval');
+    assert.equal(rig.getPoseIndex(), 1);
+
+    rig.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+test('doro-chibi preserves resting rotate(+-25) arm tilt in resetIdle', () => {
+  const env = createMockRigEnv(null);
+  try {
+    const rig = createMemeRig(env.container, 'doro-chibi', { muted: true });
+    assert.match(env.getTransform('.dr-arm-l') || '', /rotate\(-25\.00 62 150\)/);
+    assert.match(env.getTransform('.dr-arm-r') || '', /rotate\(25\.00 138 150\)/);
+
+    rig.setPlaying(true);
+    env.stepRaf(1000);
+    rig.setPlaying(false);
+
+    assert.match(env.getTransform('.dr-arm-l') || '', /rotate\(-25\.00 62 150\)/);
+    assert.match(env.getTransform('.dr-arm-r') || '', /rotate\(25\.00 138 150\)/);
+    rig.destroy();
+  } finally {
+    env.restore();
+  }
+});

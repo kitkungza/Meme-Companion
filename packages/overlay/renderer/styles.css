@@ -97,7 +97,8 @@ body {
   pointer-events: none;
 }
 
-.media-canvas.is-pixel-art {
+.media-canvas.is-pixel-art,
+.media-live.is-pixel-art {
   image-rendering: pixelated;
 }
 

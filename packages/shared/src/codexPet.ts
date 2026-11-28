@@ -144,8 +144,9 @@ export function filterCodexPets(
 }
 
 function positiveInt(value: unknown): number | null {
-  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-    return Math.floor(value);
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const floored = Math.floor(value);
+    return floored >= 1 ? floored : null;
   }
   return null;
 }

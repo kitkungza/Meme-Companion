@@ -138,6 +138,9 @@ function isCatalogItemShape(raw: unknown): raw is CatalogItem {
 export class MemeGalleryProvider implements vscode.WebviewViewProvider {
   private view: vscode.WebviewView | undefined;
   private codexCacheMemory: CatalogItem[] | null = null;
+  private codexLoadInFlight: Promise<
+    { ok: true; items: CatalogItem[]; fromCache: boolean } | { ok: false; error: string }
+  > | null = null;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -178,7 +181,9 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     void this.postMessage({
       type: 'companionsUpdated',
       companions: this.getActiveCompanions(),
+      savedCount: this.overlayClient.getSavedCompanions().length,
       overlayStatus: this.overlayClient.getStatus(),
+      poseCycleMs: this.getPoseCycleMs(),
     });
   }
 
@@ -189,6 +194,8 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     void this.postMessage({
       type: 'overlayStatus',
       overlayStatus: status,
+      companions: this.getActiveCompanions(),
+      savedCount: this.overlayClient.getSavedCompanions().length,
     });
   }
 
@@ -216,10 +223,7 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
   }
 
   private getActiveCompanions(): CompanionInstance[] {
-    if (this.overlayClient.isConnected()) {
-      return this.overlayClient.getCompanions();
-    }
-    return this.stateStore.loadState().companions;
+    return this.overlayClient.getCompanions();
   }
 
   private toWebviewCatalogItem(item: CatalogItem): CatalogItem {
@@ -251,6 +255,7 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
       type: 'state',
       builtinCatalog: BUILTIN_CATALOG,
       companions: this.getActiveCompanions(),
+      savedCount: this.overlayClient.getSavedCompanions().length,
       customItems,
       overlayStatus: this.overlayClient.refreshRuntimeStatus(),
       presetTags: SEVEN_TV_PRESET_TAGS,
@@ -319,6 +324,16 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
       }
 
       case 'toggleAllVisibility': {
+        if (!this.overlayClient.isConnected()) {
+          const saved = this.overlayClient.getSavedCompanions();
+          if (saved.length === 0) {
+            await this.postToast('info', 'No companions on screen yet — summon one below!');
+            return;
+          }
+          await this.overlayClient.restoreOverlay(true);
+          this.notifyStateChanged();
+          return;
+        }
         const active = this.getActiveCompanions();
         if (active.length === 0) {
           await this.postToast('info', 'No companions on screen yet — summon one below!');
@@ -329,6 +344,15 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
             ? msg.visible
             : !active.some((comp) => comp.visible);
         await this.overlayClient.setAllVisibility(nextVisible);
+        this.notifyStateChanged();
+        break;
+      }
+
+      case 'restoreOverlay': {
+        const restored = await this.overlayClient.restoreOverlay(true);
+        if (!restored) {
+          await this.postToast('info', 'No saved companions to restore — summon one below!');
+        }
         this.notifyStateChanged();
         break;
       }
@@ -527,20 +551,9 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async ensureCodexCatalog(
-    forceRefresh: boolean,
-  ): Promise<{ ok: true; items: CatalogItem[]; fromCache: boolean } | { ok: false; error: string }> {
-    if (!forceRefresh) {
-      if (this.codexCacheMemory) {
-        return { ok: true, items: this.codexCacheMemory, fromCache: true };
-      }
-      const diskCached = this.stateStore.loadCodexCache();
-      if (diskCached) {
-        this.codexCacheMemory = diskCached;
-        return { ok: true, items: diskCached, fromCache: true };
-      }
-    }
-
+  private async loadFreshCodexCatalog(): Promise<
+    { ok: true; items: CatalogItem[]; fromCache: boolean } | { ok: false; error: string }
+  > {
     try {
       const freshItems = await fetchCodexPets();
       this.codexCacheMemory = freshItems;
@@ -560,6 +573,30 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
             : 'Could not load Codex Pet catalog.',
       };
     }
+  }
+
+  private async ensureCodexCatalog(
+    forceRefresh: boolean,
+  ): Promise<{ ok: true; items: CatalogItem[]; fromCache: boolean } | { ok: false; error: string }> {
+    if (!forceRefresh) {
+      if (this.codexCacheMemory) {
+        return { ok: true, items: this.codexCacheMemory, fromCache: true };
+      }
+      const diskCached = this.stateStore.loadCodexCache();
+      if (diskCached) {
+        this.codexCacheMemory = diskCached;
+        return { ok: true, items: diskCached, fromCache: true };
+      }
+    }
+
+    if (this.codexLoadInFlight) {
+      return this.codexLoadInFlight;
+    }
+
+    this.codexLoadInFlight = this.loadFreshCodexCatalog().finally(() => {
+      this.codexLoadInFlight = null;
+    });
+    return this.codexLoadInFlight;
   }
 
   private async handleLoadCodexPets(forceRefresh: boolean): Promise<void> {
@@ -583,10 +620,28 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private isWithinCustomAssetsDir(targetPath: string): boolean {
+    if (!targetPath) {
+      return false;
+    }
+    try {
+      const customDir = fs.realpathSync(this.stateStore.getCustomAssetsDir());
+      const resolved = fs.realpathSync(path.resolve(targetPath));
+      if (!fs.statSync(resolved).isFile()) {
+        return false;
+      }
+      const normalize = (p: string): string =>
+        process.platform === 'win32' ? p.toLowerCase() : p;
+      const rel = path.relative(normalize(customDir), normalize(resolved));
+      return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+    } catch {
+      return false;
+    }
+  }
+
   private async handleImportCustomUrl(msg: IncomingWebviewMessage): Promise<void> {
     const rawUrl = typeof msg.url === 'string' ? msg.url.trim() : '';
     const caption = typeof msg.caption === 'string' ? msg.caption.trim() : '';
-    const audioPath = typeof msg.audioPath === 'string' ? msg.audioPath.trim() : '';
     const summonImmediately = Boolean(msg.summonImmediately);
 
     if (!rawUrl) {
@@ -611,7 +666,6 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
           type: 'animated-image',
           imageUrl: resolved.imageUrl,
           ...(caption ? { caption } : {}),
-          ...(audioPath ? { audioPath } : {}),
           source: resolved.source === '7tv' ? '7tv' : 'custom',
         },
       };
@@ -646,11 +700,20 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
     const audioPath = typeof msg.audioPath === 'string' ? msg.audioPath.trim() : '';
     const summonImmediately = Boolean(msg.summonImmediately);
 
-    if (!imagePath || !fs.existsSync(imagePath)) {
+    if (!imagePath || !this.isWithinCustomAssetsDir(imagePath)) {
       await this.postMessage({
         type: 'customImportResult',
         ok: false,
         error: 'Please choose a valid local image file first.',
+      });
+      return;
+    }
+
+    if (audioPath && !this.isWithinCustomAssetsDir(audioPath)) {
+      await this.postMessage({
+        type: 'customImportResult',
+        ok: false,
+        error: 'Please choose a valid local audio file.',
       });
       return;
     }
@@ -716,6 +779,7 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
           <span id="status-pill" class="status-pill status-disconnected">Standby</span>
         </div>
         <div class="header-actions">
+          <button id="btn-restore-overlay" class="icon-btn is-hidden" type="button" title="Restore saved companions onto screen">Restore</button>
           <button id="btn-toggle-visibility" class="icon-btn" type="button" title="Show or hide all companions on screen">Show/Hide</button>
           <button id="btn-stop-overlay" class="icon-btn danger-subtle" type="button" title="Stop background floating overlay">Stop</button>
         </div>
@@ -746,7 +810,7 @@ export class MemeGalleryProvider implements vscode.WebviewViewProvider {
 
     <section class="active-panel">
       <div class="section-heading">
-        <span>Active on Screen</span>
+        <span id="active-heading-label">Active on Screen</span>
         <span id="active-count-badge" class="count-badge">0 / 8</span>
       </div>
       <div id="active-list" class="active-list"></div>

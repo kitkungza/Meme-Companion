@@ -11,9 +11,6 @@ const {
   MAX_COMPANIONS,
   SIZE_PX,
   ensureIpv4First,
-  fetchWithTimeout,
-  parseHttpUrl,
-  readJsonOrThrow,
 } = require('@meme-companion/shared');
 
 const { clampToDisplays } = require('./src/bounds');
@@ -24,20 +21,34 @@ const {
   writeJsonAtomic,
   writeSessionFile,
 } = require('./src/sessionManager');
-const { fetchMediaDataUrl } = require('./src/mediaFetcher');
+const { fetchJsonWithLimit, fetchMediaDataUrl } = require('./src/mediaFetcher');
 
 const CAPTION_EXTRA_HEIGHT = 44;
 const MIN_SIZE_PX = 100;
 const MAX_SIZE_PX = 280;
 const DEFAULT_IDLE_EXIT_MS = 5000;
+const DEFAULT_POSE_CYCLE_MS = 2500;
+const MIN_POSE_CYCLE_MS = 500;
+const MAX_POSE_CYCLE_MS = 30000;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
 ensureIpv4First();
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+
+function clampPoseCycleMs(raw, fallback = DEFAULT_POSE_CYCLE_MS) {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return fallback;
+  }
+  return Math.max(MIN_POSE_CYCLE_MS, Math.min(MAX_POSE_CYCLE_MS, Math.round(raw)));
+}
 
 function parseCliArgs(argv) {
   const result = {
     sessionFile: null,
     stateFile: null,
     idleExitMs: DEFAULT_IDLE_EXIT_MS,
+    poseCycleMs: DEFAULT_POSE_CYCLE_MS,
+    restore: true,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -60,6 +71,15 @@ function parseCliArgs(argv) {
       if (Number.isFinite(parsed) && parsed >= 0) {
         result.idleExitMs = parsed;
       }
+    } else if (arg === '--pose-cycle-ms' && i + 1 < argv.length) {
+      result.poseCycleMs = clampPoseCycleMs(Number(argv[++i]), DEFAULT_POSE_CYCLE_MS);
+    } else if (arg.startsWith('--pose-cycle-ms=')) {
+      result.poseCycleMs = clampPoseCycleMs(
+        Number(arg.slice('--pose-cycle-ms='.length)),
+        DEFAULT_POSE_CYCLE_MS,
+      );
+    } else if (arg === '--no-restore') {
+      result.restore = false;
     }
   }
 
@@ -216,6 +236,7 @@ async function bootstrapOverlay() {
   let shuttingDown = false;
   let sessionInfo = null;
   let shouldExitExisting = false;
+  let currentPoseCycleMs = args.poseCycleMs;
 
   const token = crypto.randomBytes(32).toString('hex');
   const companions = new Map();
@@ -257,7 +278,10 @@ async function bootstrapOverlay() {
       return;
     }
     if (!win.webContents.isLoadingMainFrame()) {
-      win.webContents.send('companion:update', companion);
+      win.webContents.send('companion:update', {
+        ...companion,
+        poseCycleMs: currentPoseCycleMs,
+      });
     }
   }
 
@@ -336,7 +360,10 @@ async function bootstrapOverlay() {
         return;
       }
       const current = companions.get(companion.id) || companion;
-      win.webContents.send('companion:init', current);
+      win.webContents.send('companion:init', {
+        ...current,
+        poseCycleMs: currentPoseCycleMs,
+      });
       if (current.visible) {
         win.showInactive();
       }
@@ -598,10 +625,12 @@ async function bootstrapOverlay() {
     if (existingSession && existingSession.pid !== process.pid) {
       shouldExitExisting = true;
     } else {
-      // Restore saved companions before opening WS server so initial hello has canonical state.
-      const savedCompanions = loadStateCompanions(stateFile, screen.getAllDisplays());
-      for (const comp of savedCompanions) {
-        companions.set(comp.id, comp);
+      if (args.restore) {
+        // Restore saved companions before opening WS server so initial hello has canonical state.
+        const savedCompanions = loadStateCompanions(stateFile, screen.getAllDisplays());
+        for (const comp of savedCompanions) {
+          companions.set(comp.id, comp);
+        }
       }
 
       idleController = createIdleShutdownController(args.idleExitMs, () => {
@@ -707,6 +736,19 @@ async function bootstrapOverlay() {
   ipcMain.on('companion:set-position', (event, coords) => {
     const ctx = resolveSenderCompanion(event);
     updateCompanionPosition(ctx, coords);
+  });
+
+  ipcMain.on('companion:set-size', (event, rawSize) => {
+    const ctx = resolveSenderCompanion(event);
+    if (!ctx || typeof rawSize !== 'number' || !Number.isFinite(rawSize)) {
+      return;
+    }
+    const nextSize = clampSize(rawSize, ctx.companion.size);
+    if (nextSize === ctx.companion.size) {
+      return;
+    }
+    ctx.companion.size = nextSize;
+    syncWindowBoundsAndVisibility(ctx.win, ctx.companion);
   });
 
   ipcMain.on('companion:report-moved', (event, coords) => {
@@ -837,24 +879,10 @@ async function bootstrapOverlay() {
     if (!ctx) {
       return { ok: false, error: 'Unauthorized IPC sender' };
     }
-    const parsed = typeof rawUrl === 'string' ? parseHttpUrl(rawUrl) : null;
-    if (!parsed) {
-      return { ok: false, error: 'Only http/https URLs are allowed for JSON metadata' };
-    }
-    try {
-      const response = await fetchWithTimeout(
-        parsed.toString(),
-        { method: 'GET', headers: { accept: 'application/json' } },
-        8000,
-      );
-      const data = await readJsonOrThrow(response, 'Metadata JSON');
-      return { ok: true, data };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return fetchJsonWithLimit(rawUrl, {
+      maxBytes: MAX_JSON_BYTES,
+      timeoutMs: 8000,
+    });
   });
 
   ipcMain.on('companion:open-gallery', (event) => {
@@ -903,6 +931,7 @@ async function bootstrapOverlay() {
       type: 'hello',
       session: sessionInfo,
       companions: getCompanionsSnapshot(),
+      poseCycleMs: currentPoseCycleMs,
     });
 
     const handleDisconnect = () => {
@@ -1025,6 +1054,21 @@ async function bootstrapOverlay() {
           }
           persistState();
           broadcastEvent({ type: 'state-sync', companions: getCompanionsSnapshot() });
+          break;
+        }
+        case 'set-config': {
+          if (typeof cmd.poseCycleMs === 'number' && Number.isFinite(cmd.poseCycleMs)) {
+            const nextCycleMs = clampPoseCycleMs(cmd.poseCycleMs, currentPoseCycleMs);
+            if (nextCycleMs !== currentPoseCycleMs) {
+              currentPoseCycleMs = nextCycleMs;
+              for (const [compId, win] of windowsById.entries()) {
+                const comp = companions.get(compId);
+                if (comp) {
+                  sendWindowUpdate(win, comp);
+                }
+              }
+            }
+          }
           break;
         }
         case 'shutdown': {

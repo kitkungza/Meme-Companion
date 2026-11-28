@@ -586,10 +586,12 @@
       : resolvePoseIndex(options.poseIndex);
     let playing = false;
     let muted = typeof options.muted === 'boolean' ? options.muted : true;
-    const cycleMs =
-      typeof options.cycleMs === 'number' && Number.isFinite(options.cycleMs) && options.cycleMs >= 400
-        ? options.cycleMs
+    function normalizeCycleMs(value) {
+      return typeof value === 'number' && Number.isFinite(value) && value >= 400
+        ? Math.min(30000, Math.round(value))
         : 2500;
+    }
+    let cycleMs = normalizeCycleMs(options.cycleMs);
     const customCaption =
       typeof options.caption === 'string' && options.caption.trim().length > 0
         ? options.caption.trim()
@@ -834,6 +836,17 @@
       syncAudio();
     }
 
+    function setCycleMs(nextCycleMs) {
+      const normalized = normalizeCycleMs(nextCycleMs);
+      if (normalized === cycleMs) {
+        return;
+      }
+      cycleMs = normalized;
+      if (playing && !lockedPoseId) {
+        startCycling();
+      }
+    }
+
     function getCaption() {
       return customCaption || getCurrentPose().caption;
     }
@@ -858,6 +871,7 @@
       setPose,
       nextPose,
       setMuted,
+      setCycleMs,
       getCaption,
       getPoseIndex: () => poseIndex,
       destroy,
@@ -982,6 +996,7 @@
       setPose: () => {},
       nextPose: () => 0,
       setMuted,
+      setCycleMs: () => {},
       getCaption: () => customCaption,
       destroy() {
         playing = false;
@@ -1111,6 +1126,7 @@
       setPose: () => {},
       nextPose: () => 0,
       setMuted,
+      setCycleMs: () => {},
       getCaption: () => customCaption,
       destroy() {
         playing = false;
@@ -1192,8 +1208,8 @@
 
     function resetIdle() {
       setTransform(body, 0, 0, 0, 1, 1);
-      setTransform(armL, 0, 0, 0, 1, 1);
-      setTransform(armR, 0, 0, 0, 1, 1);
+      setTransform(armL, 0, 0, -25, 1, 1, 62, 150);
+      setTransform(armR, 0, 0, 25, 1, 1, 138, 150);
       sparkles.style.display = 'none';
       mouthPlay.style.display = 'none';
     }
@@ -1253,6 +1269,7 @@
       setPose: () => {},
       nextPose: () => 0,
       setMuted,
+      setCycleMs: () => {},
       getCaption: () => customCaption,
       destroy() {
         playing = false;

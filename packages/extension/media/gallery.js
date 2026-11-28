@@ -7,6 +7,7 @@
     activeTab: 'builtin',
     builtinCatalog: [],
     companions: [],
+    savedCount: 0,
     customItems: [],
     overlayStatus: { state: 'disconnected' },
     presetTags: [],
@@ -17,6 +18,8 @@
     sevenTvQuery: 'aemeath',
     sevenTvItems: [],
     codexLoaded: false,
+    codexLoading: false,
+    codexSearchTimer: null,
     codexItems: [],
     codexTotalCount: 0,
     codexQuery: '',
@@ -26,10 +29,13 @@
     pickedAudioPath: '',
     previewTimer: null,
     previewPoseIdx: 0,
+    previewItem: null,
   };
 
   const els = {
     statusPill: document.getElementById('status-pill'),
+    btnRestoreOverlay: document.getElementById('btn-restore-overlay'),
+    btnStopOverlay: document.getElementById('btn-stop-overlay'),
     toastBanner: document.getElementById('toast-banner'),
     missingBanner: document.getElementById('missing-runtime-banner'),
     missingReason: document.getElementById('missing-runtime-reason'),
@@ -38,6 +44,7 @@
     previewStage: document.getElementById('preview-stage'),
     previewVisual: document.getElementById('preview-visual'),
     previewCaption: document.getElementById('preview-caption'),
+    activeHeadingLabel: document.getElementById('active-heading-label'),
     activeCountBadge: document.getElementById('active-count-badge'),
     activeList: document.getElementById('active-list'),
     builtinGrid: document.getElementById('builtin-grid'),
@@ -238,6 +245,18 @@
     } else {
       els.missingBanner.classList.add('is-hidden');
     }
+
+    const isLive = st.state === 'connected' || st.state === 'connecting';
+    const hasStandby = (state.companions && state.companions.length > 0) || state.savedCount > 0;
+    if (els.btnStopOverlay) {
+      els.btnStopOverlay.classList.toggle('is-hidden', !isLive);
+    }
+    if (els.btnRestoreOverlay) {
+      els.btnRestoreOverlay.classList.toggle(
+        'is-hidden',
+        isLive || st.state === 'missing-runtime' || !hasStandby,
+      );
+    }
   }
 
   function clearPreviewTimer() {
@@ -247,8 +266,28 @@
     }
   }
 
+  function startPreviewCycleTimer() {
+    clearPreviewTimer();
+    const item = state.previewItem;
+    if (
+      !item ||
+      !item.asset ||
+      item.asset.type !== 'builtin-rig' ||
+      item.asset.rigId !== 'aemeath-lalala' ||
+      item.asset.lockedPoseId ||
+      els.previewCard.classList.contains('is-hidden')
+    ) {
+      return;
+    }
+    state.previewTimer = setInterval(() => {
+      state.previewPoseIdx = (state.previewPoseIdx + 1) % AEMEATH_CAPTIONS.length;
+      els.previewCaption.textContent = AEMEATH_CAPTIONS[state.previewPoseIdx];
+    }, state.poseCycleMs || 2500);
+  }
+
   function openSidebarPreview(item) {
     clearPreviewTimer();
+    state.previewItem = item;
     els.previewCard.classList.remove('is-hidden');
     els.previewTitle.textContent = `Preview: ${item.name}`;
     els.previewVisual.innerHTML = '';
@@ -261,10 +300,7 @@
 
       if (isPack) {
         state.previewPoseIdx = 0;
-        state.previewTimer = setInterval(() => {
-          state.previewPoseIdx = (state.previewPoseIdx + 1) % AEMEATH_CAPTIONS.length;
-          els.previewCaption.textContent = AEMEATH_CAPTIONS[state.previewPoseIdx];
-        }, state.poseCycleMs || 2500);
+        startPreviewCycleTimer();
       }
       return;
     }
@@ -288,13 +324,25 @@
 
   function renderActiveCompanions() {
     const list = state.companions || [];
+    const st = state.overlayStatus || { state: 'disconnected' };
+    const isConnected = st.state === 'connected';
+    if (els.activeHeadingLabel) {
+      els.activeHeadingLabel.textContent = isConnected
+        ? 'Active on Screen'
+        : list.length > 0
+          ? 'Saved (Standby)'
+          : 'Active on Screen';
+    }
     els.activeCountBadge.textContent = `${list.length} / ${state.maxCompanions}`;
     els.activeList.innerHTML = '';
 
     if (list.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-note';
-      empty.textContent = 'No floating companions yet — summon Aemeath or any meme below!';
+      empty.textContent =
+        !isConnected && state.savedCount > 0
+          ? `${state.savedCount} saved from previous session (auto-restore off). Summon below or click Restore.`
+          : 'No floating companions yet — summon Aemeath or any meme below!';
       els.activeList.appendChild(empty);
       return;
     }
@@ -312,7 +360,9 @@
 
       const metaEl = document.createElement('span');
       metaEl.className = 'active-chip-meta';
-      metaEl.textContent = `${comp.size}px • ${comp.visible ? 'Visible' : 'Hidden'}`;
+      metaEl.textContent = isConnected
+        ? `${comp.size}px • ${comp.visible ? 'Visible' : 'Hidden'}`
+        : `${comp.size}px • ${comp.visible ? 'Standby' : 'Standby (Hidden)'}`;
 
       top.appendChild(nameEl);
       top.appendChild(metaEl);
@@ -561,6 +611,10 @@
       chip.className = `filter-chip ${state.codexQuery.toLowerCase() === term ? 'is-selected' : ''}`;
       chip.textContent = term;
       chip.addEventListener('click', () => {
+        if (state.codexSearchTimer !== null) {
+          clearTimeout(state.codexSearchTimer);
+          state.codexSearchTimer = null;
+        }
         const nextQuery = state.codexQuery.toLowerCase() === term ? '' : term;
         state.codexQuery = nextQuery;
         els.inputCodex.value = nextQuery;
@@ -660,8 +714,8 @@
     if (tabId === '7tv' && !state.sevenTvLoaded) {
       els.input7tv.value = state.sevenTvQuery;
       runSevenTvSearch(state.sevenTvQuery);
-    } else if (tabId === 'codex' && !state.codexLoaded) {
-      state.codexLoaded = true;
+    } else if (tabId === 'codex' && !state.codexLoaded && !state.codexLoading) {
+      state.codexLoading = true;
       els.statusCodex.classList.remove('is-hidden', 'is-error');
       els.statusCodex.textContent = 'Loading Codex Pet catalog...';
       vscode.postMessage({ type: 'loadCodexPets', forceRefresh: false });
@@ -677,6 +731,12 @@
       }
     });
   });
+
+  if (els.btnRestoreOverlay) {
+    els.btnRestoreOverlay.addEventListener('click', () => {
+      vscode.postMessage({ type: 'restoreOverlay' });
+    });
+  }
 
   document.getElementById('btn-toggle-visibility').addEventListener('click', () => {
     vscode.postMessage({ type: 'toggleAllVisibility' });
@@ -696,6 +756,7 @@
 
   document.getElementById('btn-close-preview').addEventListener('click', () => {
     clearPreviewTimer();
+    state.previewItem = null;
     els.previewCard.classList.add('is-hidden');
   });
 
@@ -707,10 +768,21 @@
   els.inputCodex.addEventListener('input', () => {
     state.codexQuery = els.inputCodex.value.trim();
     renderCodexChips();
-    vscode.postMessage({ type: 'searchCodexPets', query: state.codexQuery });
+    if (state.codexSearchTimer !== null) {
+      clearTimeout(state.codexSearchTimer);
+    }
+    state.codexSearchTimer = setTimeout(() => {
+      state.codexSearchTimer = null;
+      vscode.postMessage({ type: 'searchCodexPets', query: state.codexQuery });
+    }, 150);
   });
 
   document.getElementById('btn-refresh-codex').addEventListener('click', () => {
+    if (state.codexSearchTimer !== null) {
+      clearTimeout(state.codexSearchTimer);
+      state.codexSearchTimer = null;
+    }
+    state.codexLoading = true;
     els.statusCodex.classList.remove('is-hidden', 'is-error');
     els.statusCodex.textContent = 'Refreshing Codex Pet catalog...';
     vscode.postMessage({ type: 'loadCodexPets', forceRefresh: true });
@@ -730,7 +802,6 @@
       type: 'importCustomUrl',
       url: els.customUrlInput.value,
       caption: els.customUrlCaption.value,
-      audioPath: state.pickedAudioPath,
       summonImmediately: true,
     });
   });
@@ -740,7 +811,6 @@
       type: 'importCustomUrl',
       url: els.customUrlInput.value,
       caption: els.customUrlCaption.value,
-      audioPath: state.pickedAudioPath,
       summonImmediately: false,
     });
   });
@@ -791,6 +861,7 @@
       case 'state': {
         state.builtinCatalog = msg.builtinCatalog || [];
         state.companions = msg.companions || [];
+        state.savedCount = typeof msg.savedCount === 'number' ? msg.savedCount : 0;
         state.customItems = msg.customItems || [];
         state.overlayStatus = msg.overlayStatus || { state: 'disconnected' };
         state.presetTags = msg.presetTags || [];
@@ -810,17 +881,34 @@
 
       case 'companionsUpdated': {
         state.companions = msg.companions || [];
+        if (typeof msg.savedCount === 'number') {
+          state.savedCount = msg.savedCount;
+        }
+        if (typeof msg.poseCycleMs === 'number' && Number.isFinite(msg.poseCycleMs)) {
+          const prevCycleMs = state.poseCycleMs;
+          state.poseCycleMs = msg.poseCycleMs;
+          if (prevCycleMs !== state.poseCycleMs && state.previewTimer !== null) {
+            startPreviewCycleTimer();
+          }
+        }
         if (msg.overlayStatus) {
           state.overlayStatus = msg.overlayStatus;
-          renderOverlayStatus();
         }
+        renderOverlayStatus();
         renderActiveCompanions();
         break;
       }
 
       case 'overlayStatus': {
         state.overlayStatus = msg.overlayStatus || { state: 'disconnected' };
+        if (Array.isArray(msg.companions)) {
+          state.companions = msg.companions;
+        }
+        if (typeof msg.savedCount === 'number') {
+          state.savedCount = msg.savedCount;
+        }
         renderOverlayStatus();
+        renderActiveCompanions();
         break;
       }
 
@@ -830,9 +918,12 @@
       }
 
       case 'codexPetsResult': {
+        state.codexLoading = false;
         if (msg.error) {
+          state.codexLoaded = false;
           renderCodexGrid([], 0, msg.error, true);
         } else {
+          state.codexLoaded = true;
           state.codexItems = msg.items || [];
           state.codexTotalCount = msg.totalCount || 0;
           if (state.codexQuery) {
@@ -875,6 +966,14 @@
           state.customItems = msg.customItems;
           renderCustomList();
         }
+        state.pickedImagePath = '';
+        state.pickedImagePreview = '';
+        state.pickedAudioPath = '';
+        els.pickedImageLabel.textContent = 'No image selected';
+        els.pickedAudioLabel.textContent = 'None';
+        els.btnClearAudio.classList.add('is-hidden');
+        els.customLocalName.value = '';
+        els.customLocalCaption.value = '';
         els.customUrlInput.value = '';
         els.customUrlCaption.value = '';
         showToast(

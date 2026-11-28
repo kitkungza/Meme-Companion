@@ -27,6 +27,7 @@
   let currentAssetKey = null;
   let activePlayer = null;
   let lastInteractive = false;
+  let currentPoseCycleMs = 2500;
 
   let activePointerId = null;
   let startWinX = 0;
@@ -38,8 +39,9 @@
   let wheelSyncTimer = null;
 
   function positiveInt(value) {
-    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
-      return Math.floor(value);
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      const floored = Math.floor(value);
+      return floored >= 1 ? floored : null;
     }
     return null;
   }
@@ -293,6 +295,7 @@
           freezeCanvas.height = h;
           if (w <= 64 && h <= 64) {
             freezeCanvas.classList.add('is-pixel-art');
+            liveImg.classList.add('is-pixel-art');
           }
           const ctx = freezeCanvas.getContext('2d');
           if (ctx) {
@@ -535,6 +538,7 @@
       lockedPoseId: asset.lockedPoseId,
       poseIndex: companion.poseIndex,
       muted: companion.muted,
+      cycleMs: currentPoseCycleMs,
       caption: asset.caption,
       onPoseChange: (_idx, pose) => {
         if (pose && !asset.caption) {
@@ -564,6 +568,10 @@
       return;
     }
 
+    if (typeof companion.poseCycleMs === 'number' && Number.isFinite(companion.poseCycleMs)) {
+      currentPoseCycleMs = companion.poseCycleMs;
+    }
+
     const prevCompanion = currentCompanion;
     currentCompanion = companion;
 
@@ -591,6 +599,9 @@
       ) {
         activePlayer.setMuted(Boolean(companion.muted));
       }
+      if (typeof activePlayer.setCycleMs === 'function') {
+        activePlayer.setCycleMs(currentPoseCycleMs);
+      }
     }
 
     const playRes = controller.setPlayMode(companion.playMode === 'always' ? 'always' : 'hover');
@@ -598,7 +609,7 @@
   }
 
   function handleHoverMove(e) {
-    if (!currentCompanion || controller.isDragging()) {
+    if (!currentCompanion || activePointerId !== null || controller.isDragging()) {
       return;
     }
     const inside = isPointInsideHitRegion(e.clientX, e.clientY);
@@ -616,11 +627,12 @@
   window.addEventListener('mousemove', handleHoverMove);
 
   document.addEventListener('mouseleave', () => {
+    if (activePointerId !== null || controller.isDragging()) {
+      return;
+    }
     const res = controller.onPointerLeave();
     syncPlayingState(res.playing);
-    if (!controller.isDragging()) {
-      setWindowInteractive(false);
-    }
+    setWindowInteractive(false);
   });
 
   stageEl.addEventListener('pointerdown', (e) => {
@@ -702,13 +714,22 @@
 
     if (cancelled) {
       pendingDragPos = null;
-      const cancelRes = controller.onPointerCancel();
-      syncPlayingState(cancelRes.playing);
+      controller.onPointerCancel();
       if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
-        setWindowInteractive(isPointInsideHitRegion(e.clientX, e.clientY));
+        const stillInside = isPointInsideHitRegion(e.clientX, e.clientY);
+        if (stillInside && !controller.isHovered()) {
+          controller.onPointerEnter();
+        } else if (!stillInside && controller.isHovered()) {
+          controller.onPointerLeave();
+        }
+        setWindowInteractive(stillInside);
       } else {
+        if (controller.isHovered()) {
+          controller.onPointerLeave();
+        }
         setWindowInteractive(false);
       }
+      syncPlayingState(controller.isPlaying());
       return;
     }
 
@@ -744,10 +765,17 @@
 
     if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
       const stillInside = isPointInsideHitRegion(e.clientX, e.clientY);
-      if (!stillInside && controller.isHovered()) {
+      if (stillInside && !controller.isHovered()) {
+        controller.onPointerEnter();
+      } else if (!stillInside && controller.isHovered()) {
         controller.onPointerLeave();
       }
       setWindowInteractive(stillInside);
+    } else {
+      if (controller.isHovered()) {
+        controller.onPointerLeave();
+      }
+      setWindowInteractive(false);
     }
     syncPlayingState(controller.isPlaying());
   }
@@ -769,6 +797,9 @@
       if (!currentCompanion) {
         return;
       }
+      if (!Number.isFinite(e.deltaY) || e.deltaY === 0) {
+        return;
+      }
       if (!lastInteractive && !isPointInsideHitRegion(e.clientX, e.clientY)) {
         return;
       }
@@ -786,6 +817,9 @@
 
       currentCompanion.size = nextSize;
       applySizeCss(nextSize);
+      if (typeof api.setSize === 'function') {
+        api.setSize(nextSize);
+      }
       if (wheelSyncTimer !== null) {
         clearTimeout(wheelSyncTimer);
       }

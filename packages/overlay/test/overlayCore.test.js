@@ -15,7 +15,7 @@ const {
   readLiveSession,
   createIdleShutdownController,
 } = require('../src/sessionManager');
-const { fetchMediaDataUrl } = require('../src/mediaFetcher');
+const { fetchJsonWithLimit, fetchMediaDataUrl } = require('../src/mediaFetcher');
 
 function createTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -130,6 +130,21 @@ test('acquireStartupLock serializes concurrent callers and recovers stale locks'
     assert.ok(recovered);
     recovered.release();
     assert.equal(fs.existsSync(lockPath), false);
+
+    // Lock with dead PID and fresh mtime (< staleMs) recovers immediately
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, createdAt: Date.now() }), 'utf8');
+    const nowTime = new Date();
+    fs.utimesSync(lockPath, nowTime, nowTime);
+    const deadPidRecovered = acquireStartupLock(lockPath, 15000, () => false);
+    assert.ok(deadPidRecovered);
+    deadPidRecovered.release();
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // Lock with live PID and fresh mtime is NOT broken
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), 'utf8');
+    const liveHeld = acquireStartupLock(lockPath, 15000, () => true);
+    assert.equal(liveHeld, null);
+    fs.unlinkSync(lockPath);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -256,6 +271,84 @@ test('fetchMediaDataUrl supports data URLs, remote HTTP fetches with cache, auth
     });
     assert.equal(failRemote.ok, false);
     assert.match(failRemote.error, /404/);
+
+    // Oversized Content-Length header aborts without reading stream
+    let headerBodyCancelled = false;
+    let headerBodyPulled = 0;
+    const headerStream = new ReadableStream(
+      {
+        pull(controller) {
+          headerBodyPulled += 1;
+          controller.enqueue(new Uint8Array(1024));
+        },
+        cancel() {
+          headerBodyCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const tooBigHeader = await fetchMediaDataUrl('https://cdn.7tv.app/emote/huge-header/4x.webp', {
+      maxBytes: 2048,
+      fetchImpl: async () =>
+        new Response(headerStream, {
+          status: 200,
+          headers: { 'content-type': 'image/webp', 'content-length': '9999999' },
+        }),
+    });
+    assert.equal(tooBigHeader.ok, false);
+    assert.match(tooBigHeader.error, /exceeds max allowed size/i);
+    assert.equal(headerBodyCancelled, true);
+    assert.equal(headerBodyPulled, 0);
+
+    // Chunked streaming response without Content-Length aborts early once cumulative bytes exceed maxBytes
+    let chunkPulledCount = 0;
+    let chunkStreamCancelled = false;
+    const chunkedStream = new ReadableStream({
+      pull(controller) {
+        chunkPulledCount += 1;
+        controller.enqueue(new Uint8Array(1024));
+        if (chunkPulledCount >= 50) {
+          controller.close();
+        }
+      },
+      cancel() {
+        chunkStreamCancelled = true;
+      },
+    });
+    const tooBigStream = await fetchMediaDataUrl('https://cdn.7tv.app/emote/huge-stream/4x.webp', {
+      maxBytes: 2500,
+      fetchImpl: async () =>
+        new Response(chunkedStream, {
+          status: 200,
+          headers: { 'content-type': 'image/webp' },
+        }),
+    });
+    assert.equal(tooBigStream.ok, false);
+    assert.match(tooBigStream.error, /exceeds max allowed size/i);
+    assert.equal(chunkStreamCancelled, true);
+    assert.ok(chunkPulledCount <= 4, `Expected early abort <= 4 chunks, got ${chunkPulledCount}`);
+
+    // fetchJsonWithLimit also enforces streaming byte cap
+    let jsonCancelled = false;
+    const hugeJsonStream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode('x'.repeat(2048)));
+      },
+      cancel() {
+        jsonCancelled = true;
+      },
+    });
+    const tooBigJson = await fetchJsonWithLimit('https://codex-pet.org/pets/aemeath/pet.json', {
+      maxBytes: 3000,
+      fetchImpl: async () =>
+        new Response(hugeJsonStream, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    assert.equal(tooBigJson.ok, false);
+    assert.match(tooBigJson.error, /exceeds max allowed size/i);
+    assert.equal(jsonCancelled, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });

@@ -33,6 +33,8 @@ export interface OverlayClientOptions {
   extensionPath: string;
   stateStore: StateStore;
   getConfiguredOverlayPath: () => string;
+  getPoseCycleMs?: () => number;
+  getAutoRestore?: () => boolean;
   spawnImpl?: typeof spawn;
   resolveRuntimeImpl?: typeof resolveOverlayRuntime;
   spawnTimeoutMs?: number;
@@ -71,6 +73,8 @@ export class OverlayClient extends EventEmitter {
   private readonly extensionPath: string;
   private readonly stateStore: StateStore;
   private readonly getConfiguredOverlayPath: () => string;
+  private readonly getPoseCycleMs: () => number;
+  private readonly getAutoRestore: () => boolean;
   private readonly spawnImpl: typeof spawn;
   private readonly resolveRuntimeImpl: typeof resolveOverlayRuntime;
   private readonly spawnTimeoutMs: number;
@@ -79,6 +83,7 @@ export class OverlayClient extends EventEmitter {
   private ws: WebSocket | null = null;
   private tryConnectInFlight: Promise<boolean> | null = null;
   private connectInFlight: Promise<boolean> | null = null;
+  private pendingRestoreOnConnect = false;
   private readonly pendingSockets = new Set<WebSocket>();
   private companions: CompanionInstance[];
   private status: OverlayStatus;
@@ -89,11 +94,13 @@ export class OverlayClient extends EventEmitter {
     this.extensionPath = options.extensionPath;
     this.stateStore = options.stateStore;
     this.getConfiguredOverlayPath = options.getConfiguredOverlayPath;
+    this.getPoseCycleMs = options.getPoseCycleMs ?? (() => 2500);
+    this.getAutoRestore = options.getAutoRestore ?? (() => true);
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.resolveRuntimeImpl = options.resolveRuntimeImpl ?? resolveOverlayRuntime;
     this.spawnTimeoutMs = options.spawnTimeoutMs ?? 10_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 120;
-    this.companions = this.stateStore.loadState().companions;
+    this.companions = this.getAutoRestore() ? this.stateStore.loadState().companions : [];
     this.status = { state: 'disconnected' };
     this.refreshRuntimeStatus();
   }
@@ -104,6 +111,29 @@ export class OverlayClient extends EventEmitter {
 
   getCompanions(): CompanionInstance[] {
     return this.companions.map((comp) => ({ ...comp }));
+  }
+
+  getSavedCompanions(): CompanionInstance[] {
+    return this.stateStore.loadState().companions;
+  }
+
+  syncOfflineCompanions(): void {
+    if (this.isConnected()) {
+      return;
+    }
+    this.companions = this.getAutoRestore() ? this.stateStore.loadState().companions : [];
+    this.emit('state-sync', this.getCompanions());
+  }
+
+  async setConfig(config: { poseCycleMs?: number }): Promise<boolean> {
+    if (!this.isConnected()) {
+      return false;
+    }
+    if (typeof config.poseCycleMs !== 'number' || !Number.isFinite(config.poseCycleMs)) {
+      return false;
+    }
+    const poseCycleMs = Math.max(500, Math.min(30000, Math.round(config.poseCycleMs)));
+    return this.sendRaw({ type: 'set-config', poseCycleMs });
   }
 
   isConnected(): boolean {
@@ -296,6 +326,16 @@ export class OverlayClient extends EventEmitter {
             overlayDir,
           });
           this.handleBridgeEvent(parsed);
+          try {
+            socket.send(
+              JSON.stringify({
+                type: 'set-config',
+                poseCycleMs: this.getPoseCycleMs(),
+              } satisfies BridgeCommand),
+            );
+          } catch {
+            // Ignore transient write error if socket closes immediately after hello.
+          }
           finish(true);
           return;
         }
@@ -321,10 +361,12 @@ export class OverlayClient extends EventEmitter {
         if (this.ws === socket) {
           this.ws = null;
           if (!this.disposed) {
+            this.companions = this.getAutoRestore() ? this.stateStore.loadState().companions : [];
             this.refreshRuntimeStatus();
             if (this.status.state === 'connected') {
               this.setStatus({ state: 'disconnected', overlayDir });
             }
+            this.emit('state-sync', this.getCompanions());
           }
         }
         if (!settled) {
@@ -340,7 +382,7 @@ export class OverlayClient extends EventEmitter {
     }
     const session = this.readLiveSession();
     if (!session) {
-      this.companions = this.stateStore.loadState().companions;
+      this.companions = this.getAutoRestore() ? this.stateStore.loadState().companions : [];
       this.refreshRuntimeStatus();
       return false;
     }
@@ -376,9 +418,12 @@ export class OverlayClient extends EventEmitter {
     return this.tryConnectInFlight;
   }
 
-  async ensureConnected(): Promise<boolean> {
+  async ensureConnected(options?: { restore?: boolean }): Promise<boolean> {
     if (this.disposed) {
       return false;
+    }
+    if (options?.restore) {
+      this.pendingRestoreOnConnect = true;
     }
     if (this.isConnected()) {
       return true;
@@ -389,6 +434,7 @@ export class OverlayClient extends EventEmitter {
 
     this.connectInFlight = this.connectOrSpawnInternal().finally(() => {
       this.connectInFlight = null;
+      this.pendingRestoreOnConnect = false;
     });
     return this.connectInFlight;
   }
@@ -428,13 +474,19 @@ export class OverlayClient extends EventEmitter {
 
     this.setStatus({ state: 'connecting', overlayDir: runtime.overlayDir });
 
+    const shouldRestore = this.pendingRestoreOnConnect || this.getAutoRestore();
     const args = [
       runtime.entryScript,
       '--session-file',
       this.stateStore.getSessionFilePath(),
       '--state-file',
       this.stateStore.getStateFilePath(),
+      '--pose-cycle-ms',
+      String(this.getPoseCycleMs()),
     ];
+    if (!shouldRestore) {
+      args.push('--no-restore');
+    }
 
     const spawnState: {
       error: Error | null;
@@ -446,9 +498,13 @@ export class OverlayClient extends EventEmitter {
       exited: false,
     };
 
+    const spawnEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete spawnEnv.ELECTRON_RUN_AS_NODE;
+
     const useShell = process.platform === 'win32' && runtime.electronBin.toLowerCase().endsWith('.cmd');
     const child = this.spawnImpl(runtime.electronBin, args, {
       cwd: runtime.overlayDir,
+      env: spawnEnv,
       detached: true,
       windowsHide: true,
       stdio: 'ignore',
@@ -551,7 +607,7 @@ export class OverlayClient extends EventEmitter {
       return this.sendRaw({ type: 'update', id, patch });
     }
     const nextState = this.stateStore.updateCompanion(id, patch);
-    this.companions = nextState.companions;
+    this.companions = this.getAutoRestore() ? nextState.companions : [];
     this.emit('state-sync', this.getCompanions());
     return true;
   }
@@ -561,7 +617,7 @@ export class OverlayClient extends EventEmitter {
       return this.sendRaw({ type: 'remove', id });
     }
     const nextState = this.stateStore.removeCompanion(id);
-    this.companions = nextState.companions;
+    this.companions = this.getAutoRestore() ? nextState.companions : [];
     this.emit('state-sync', this.getCompanions());
     return true;
   }
@@ -577,16 +633,57 @@ export class OverlayClient extends EventEmitter {
     return this.sendRaw({ type: 'next-pose', id });
   }
 
+  async restoreOverlay(forceVisible = false): Promise<boolean> {
+    const savedState = this.stateStore.loadState();
+    if (savedState.companions.length === 0 && !this.isConnected()) {
+      return false;
+    }
+
+    if (this.isConnected()) {
+      if (forceVisible) {
+        return this.setAllVisibility(true);
+      }
+      return true;
+    }
+
+    let targetCompanions = savedState.companions;
+    if (forceVisible) {
+      targetCompanions = savedState.companions.map((comp) => ({
+        ...comp,
+        visible: true,
+      }));
+      this.stateStore.saveState({
+        ...savedState,
+        companions: targetCompanions,
+      });
+    }
+
+    const connected = await this.ensureConnected({ restore: true });
+    if (!connected) {
+      return false;
+    }
+
+    if (this.companions.length === 0 && targetCompanions.length > 0) {
+      this.sendRaw({ type: 'sync-all', companions: targetCompanions });
+    } else if (forceVisible && this.companions.some((c) => !c.visible)) {
+      this.sendRaw({ type: 'set-all-visibility', visible: true });
+    }
+    return true;
+  }
+
   async setAllVisibility(visible: boolean): Promise<boolean> {
     if (this.isConnected()) {
       return this.sendRaw({ type: 'set-all-visibility', visible });
     }
+    if (visible) {
+      return this.restoreOverlay(true);
+    }
     const state = this.stateStore.loadState();
     for (const comp of state.companions) {
-      comp.visible = visible;
+      comp.visible = false;
     }
     this.stateStore.saveState(state);
-    this.companions = state.companions;
+    this.companions = this.getAutoRestore() ? state.companions : [];
     this.emit('state-sync', this.getCompanions());
     return true;
   }
@@ -604,10 +701,12 @@ export class OverlayClient extends EventEmitter {
       }
       this.ws = null;
     }
+    this.companions = this.getAutoRestore() ? this.stateStore.loadState().companions : [];
     this.refreshRuntimeStatus();
     if (this.status.state !== 'missing-runtime') {
       this.setStatus({ state: 'disconnected', overlayDir: this.status.overlayDir });
     }
+    this.emit('state-sync', this.getCompanions());
   }
 
   dispose(): void {

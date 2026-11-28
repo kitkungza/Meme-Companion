@@ -236,6 +236,9 @@ async function runSmokeTest() {
 
   try {
     console.log(`[smoke] Spawning Electron overlay: ${electronBin}`);
+    const spawnEnv = { ...process.env };
+    delete spawnEnv.ELECTRON_RUN_AS_NODE;
+
     child = spawn(
       electronBin,
       [
@@ -249,6 +252,7 @@ async function runSmokeTest() {
       ],
       {
         cwd: ROOT_DIR,
+        env: spawnEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );

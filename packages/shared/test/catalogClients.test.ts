@@ -319,6 +319,16 @@ test('inferSpritesheetGrid handles all 4 branches (explicit pet.json, horizontal
     frameCount: 1,
     fps: 8,
   });
+
+  // Fractional frame dimensions < 1 must be ignored rather than producing 0x0 frames.
+  assert.deepEqual(inferSpritesheetGrid(256, 256, { frameWidth: 0.5, frameHeight: 0.5 }), {
+    frameWidth: 64,
+    frameHeight: 64,
+    cols: 4,
+    rows: 4,
+    frameCount: 16,
+    fps: 8,
+  });
 });
 
 test('resolveCustomMediaUrl enforces http/https allowlist, handles direct images, 7TV pages, og:image HTML, and fails actionably', async () => {

@@ -63,6 +63,10 @@ contextBridge.exposeInMainWorld('companionApi', {
     ipcRenderer.send('companion:set-position', { x, y });
   },
 
+  setSize(size) {
+    ipcRenderer.send('companion:set-size', size);
+  },
+
   reportMoved(x, y) {
     ipcRenderer.send('companion:report-moved', { x, y });
   },

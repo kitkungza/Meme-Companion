@@ -94,12 +94,13 @@ export type BridgeCommand =
   | { type: 'remove'; id: string }
   | { type: 'next-pose'; id: string }
   | { type: 'set-all-visibility'; visible: boolean }
+  | { type: 'set-config'; poseCycleMs?: number }
   | { type: 'shutdown' };
 
 /** Events broadcast from the overlay server to connected VS Code clients. */
 export type BridgeEvent =
-  | { type: 'hello'; session: SessionInfo; companions: CompanionInstance[] }
-  | { type: 'state-sync'; companions: CompanionInstance[] }
+  | { type: 'hello'; session: SessionInfo; companions: CompanionInstance[]; poseCycleMs?: number }
+  | { type: 'state-sync'; companions: CompanionInstance[]; poseCycleMs?: number }
   | { type: 'moved'; id: string; x: number; y: number }
   | { type: 'updated'; companion: CompanionInstance }
   | { type: 'closed'; id: string }

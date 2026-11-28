@@ -6,18 +6,49 @@ import { StateStore } from './stateStore';
 
 let activeOverlayClient: OverlayClient | null = null;
 
+function getPoseCycleMs(): number {
+  const raw = vscode.workspace
+    .getConfiguration('memeCompanion')
+    .get<number>('poseCycleMs', 2500);
+  return Number.isFinite(raw) && raw >= 500 ? Math.min(30000, Math.round(raw)) : 2500;
+}
+
+function getAutoRestore(): boolean {
+  return vscode.workspace
+    .getConfiguration('memeCompanion')
+    .get<boolean>('autoRestore', true);
+}
+
 function updateStatusBar(
   item: vscode.StatusBarItem,
   companions: CompanionInstance[],
   overlayClient: OverlayClient,
 ): void {
   const status = overlayClient.getStatus();
-  if (companions.length === 0) {
+  const savedCount = overlayClient.getSavedCompanions().length;
+
+  if (status.state !== 'connected') {
+    if (status.state === 'missing-runtime') {
+      item.text = '$(sparkle) Meme Companion';
+      item.tooltip = 'Meme Companion (Overlay runtime missing — click to open Gallery)';
+      return;
+    }
+    if (companions.length > 0) {
+      item.text = `$(sparkle) Meme (${companions.length} standby)`;
+      item.tooltip = `Meme Companion in Standby (${companions.length} saved) — click to restore floating companions`;
+      return;
+    }
     item.text = '$(sparkle) Meme Companion';
     item.tooltip =
-      status.state === 'missing-runtime'
-        ? 'Meme Companion (Overlay runtime missing — click to open Gallery)'
+      savedCount > 0
+        ? `Open Meme Companion Character Gallery (${savedCount} saved in Standby)`
         : 'Open Meme Companion Character Gallery';
+    return;
+  }
+
+  if (companions.length === 0) {
+    item.text = '$(sparkle) Meme Companion';
+    item.tooltip = 'Open Meme Companion Character Gallery';
     return;
   }
 
@@ -40,6 +71,8 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.workspace
         .getConfiguration('memeCompanion')
         .get<string>('overlayPath', ''),
+    getPoseCycleMs,
+    getAutoRestore,
   });
   activeOverlayClient = overlayClient;
 
@@ -54,13 +87,11 @@ export function activate(context: vscode.ExtensionContext): void {
     100,
   );
   statusBarItem.command = 'memeCompanion.statusBarAction';
-  updateStatusBar(statusBarItem, stateStore.loadState().companions, overlayClient);
+  updateStatusBar(statusBarItem, overlayClient.getCompanions(), overlayClient);
   statusBarItem.show();
 
   const refreshUi = (): void => {
-    const companions = overlayClient.isConnected()
-      ? overlayClient.getCompanions()
-      : stateStore.loadState().companions;
+    const companions = overlayClient.getCompanions();
     updateStatusBar(statusBarItem, companions, overlayClient);
     galleryProvider.notifyStateChanged();
   };
@@ -70,9 +101,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   overlayClient.on('status', (status) => {
-    const companions = overlayClient.isConnected()
-      ? overlayClient.getCompanions()
-      : stateStore.loadState().companions;
+    const companions = overlayClient.getCompanions();
     updateStatusBar(statusBarItem, companions, overlayClient);
     galleryProvider.notifyStatusChanged(status);
   });
@@ -91,11 +120,20 @@ export function activate(context: vscode.ExtensionContext): void {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (
-        e.affectsConfiguration('memeCompanion.overlayPath') ||
-        e.affectsConfiguration('memeCompanion.poseCycleMs')
-      ) {
+      let changed = false;
+      if (e.affectsConfiguration('memeCompanion.overlayPath')) {
         overlayClient.refreshRuntimeStatus();
+        changed = true;
+      }
+      if (e.affectsConfiguration('memeCompanion.poseCycleMs')) {
+        void overlayClient.setConfig({ poseCycleMs: getPoseCycleMs() });
+        changed = true;
+      }
+      if (e.affectsConfiguration('memeCompanion.autoRestore')) {
+        overlayClient.syncOfflineCompanions();
+        changed = true;
+      }
+      if (changed) {
         refreshUi();
       }
     }),
@@ -125,9 +163,17 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand('memeCompanion.toggleAllVisibility', async () => {
-      const current = overlayClient.isConnected()
-        ? overlayClient.getCompanions()
-        : stateStore.loadState().companions;
+      if (!overlayClient.isConnected()) {
+        const saved = overlayClient.getSavedCompanions();
+        if (saved.length === 0) {
+          await vscode.commands.executeCommand('memeCompanion.openGallery');
+          return;
+        }
+        await overlayClient.restoreOverlay(true);
+        refreshUi();
+        return;
+      }
+      const current = overlayClient.getCompanions();
       if (current.length === 0) {
         await vscode.commands.executeCommand('memeCompanion.openGallery');
         return;
@@ -146,9 +192,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showInformationMessage('Meme Companion overlay stopped.');
     }),
     vscode.commands.registerCommand('memeCompanion.statusBarAction', async () => {
-      const current = overlayClient.isConnected()
-        ? overlayClient.getCompanions()
-        : stateStore.loadState().companions;
+      const current = overlayClient.getCompanions();
       if (current.length === 0) {
         await vscode.commands.executeCommand('memeCompanion.openGallery');
         return;
@@ -157,9 +201,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
-  const autoRestore = vscode.workspace
-    .getConfiguration('memeCompanion')
-    .get<boolean>('autoRestore', true);
+  const autoRestore = getAutoRestore();
   const savedCompanions = stateStore.loadState().companions;
 
   if (autoRestore && savedCompanions.length > 0) {

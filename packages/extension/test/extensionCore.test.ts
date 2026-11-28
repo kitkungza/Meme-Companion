@@ -546,3 +546,187 @@ test('OverlayClient fails fast when spawned child exits with non-zero exit code'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('OverlayClient strips ELECTRON_RUN_AS_NODE from spawnImpl env and wires poseCycleMs', async () => {
+  const dir = createTempDir('meme-client-env-');
+  const server = await startMockOverlayServer();
+  const receivedCommands: Array<Record<string, unknown>> = [];
+
+  server.wss.on('connection', (ws: WebSocket) => {
+    ws.on('message', (raw) => {
+      receivedCommands.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        session: { port: server.port, token: 'tok', pid: process.pid, startedAt: '' },
+        companions: [],
+      }),
+    );
+  });
+
+  const prevRunAsNode = process.env.ELECTRON_RUN_AS_NODE;
+  process.env.ELECTRON_RUN_AS_NODE = '1';
+
+  let capturedArgs: string[] = [];
+  let capturedEnv: NodeJS.ProcessEnv | undefined;
+  let currentCycleMs = 1200;
+
+  const store = new StateStore(dir);
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+    getPoseCycleMs: () => currentCycleMs,
+    spawnTimeoutMs: 2500,
+    pollIntervalMs: 20,
+    resolveRuntimeImpl: () => ({
+      ok: true,
+      overlayDir: dir,
+      electronBin: 'electron.exe',
+      entryScript: path.join(dir, 'main.js'),
+      source: 'default-paths',
+    }),
+    spawnImpl: ((_cmd: string, args?: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+      capturedArgs = Array.isArray(args) ? [...args] : [];
+      capturedEnv = opts?.env;
+      const fakeChild = new EventEmitter() as EventEmitter & { unref: () => void };
+      fakeChild.unref = () => {};
+      setTimeout(() => {
+        fs.writeFileSync(
+          store.getSessionFilePath(),
+          JSON.stringify({ port: server.port, token: 'tok', pid: process.pid, startedAt: '' }),
+          'utf8',
+        );
+      }, 20);
+      return fakeChild as unknown as ChildProcess;
+    }) as NonNullable<ConstructorParameters<typeof OverlayClient>[0]['spawnImpl']>,
+  });
+
+  try {
+    const ok = await client.ensureConnected();
+    assert.equal(ok, true);
+    assert.ok(capturedEnv, 'Expected spawnImpl to receive explicit env object');
+    assert.equal('ELECTRON_RUN_AS_NODE' in capturedEnv, false);
+    assert.equal(capturedEnv.ELECTRON_RUN_AS_NODE, undefined);
+
+    const cycleIdx = capturedArgs.indexOf('--pose-cycle-ms');
+    assert.ok(cycleIdx >= 0);
+    assert.equal(capturedArgs[cycleIdx + 1], '1200');
+
+    currentCycleMs = 800;
+    const sent = await client.setConfig({ poseCycleMs: 800 });
+    assert.equal(sent, true);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      receivedCommands.some((c) => c.type === 'set-config' && c.poseCycleMs === 1200),
+      'Expected initial set-config on connect',
+    );
+    assert.ok(
+      receivedCommands.some((c) => c.type === 'set-config' && c.poseCycleMs === 800),
+      'Expected updated set-config from setConfig()',
+    );
+  } finally {
+    if (prevRunAsNode === undefined) {
+      delete process.env.ELECTRON_RUN_AS_NODE;
+    } else {
+      process.env.ELECTRON_RUN_AS_NODE = prevRunAsNode;
+    }
+    client.dispose();
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OverlayClient respects autoRestore=false by starting empty, passing --no-restore on summon, and allowing explicit restore', async () => {
+  const dir = createTempDir('meme-client-norestore-');
+  const server = await startMockOverlayServer();
+  const receivedCommands: Array<Record<string, unknown>> = [];
+
+  server.wss.on('connection', (ws: WebSocket) => {
+    ws.on('message', (raw) => {
+      receivedCommands.push(JSON.parse(raw.toString('utf8')) as Record<string, unknown>);
+    });
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        session: { port: server.port, token: 'tok', pid: process.pid, startedAt: '' },
+        companions: [],
+      }),
+    );
+  });
+
+  const store = new StateStore(dir);
+  for (let i = 0; i < MAX_COMPANIONS; i += 1) {
+    store.addCompanion(
+      createDefaultCompanion(BUILTIN_CATALOG[0].asset, `saved-${i}`, { x: 100 + i * 10, y: 100 }),
+    );
+  }
+  assert.equal(store.loadState().companions.length, MAX_COMPANIONS);
+
+  const spawnArgsList: string[][] = [];
+  const client = new OverlayClient({
+    extensionPath: dir,
+    stateStore: store,
+    getConfiguredOverlayPath: () => '',
+    getAutoRestore: () => false,
+    spawnTimeoutMs: 2500,
+    pollIntervalMs: 20,
+    resolveRuntimeImpl: () => ({
+      ok: true,
+      overlayDir: dir,
+      electronBin: 'electron.exe',
+      entryScript: path.join(dir, 'main.js'),
+      source: 'default-paths',
+    }),
+    spawnImpl: ((_cmd: string, args?: readonly string[]) => {
+      spawnArgsList.push(Array.isArray(args) ? [...args] : []);
+      const fakeChild = new EventEmitter() as EventEmitter & { unref: () => void };
+      fakeChild.unref = () => {};
+      setTimeout(() => {
+        fs.writeFileSync(
+          store.getSessionFilePath(),
+          JSON.stringify({ port: server.port, token: 'tok', pid: process.pid, startedAt: '' }),
+          'utf8',
+        );
+      }, 20);
+      return fakeChild as unknown as ChildProcess;
+    }) as NonNullable<ConstructorParameters<typeof OverlayClient>[0]['spawnImpl']>,
+  });
+
+  try {
+    // With autoRestore=false and no live overlay, active companions start empty despite 8 saved on disk.
+    assert.equal(client.getCompanions().length, 0);
+    assert.equal(client.getSavedCompanions().length, MAX_COMPANIONS);
+
+    const newComp = createDefaultCompanion(BUILTIN_CATALOG[1].asset, 'fresh-1');
+    const spawnRes = await client.spawnCompanion(newComp);
+    assert.equal(spawnRes.ok, true);
+    assert.equal(spawnArgsList.length, 1);
+    assert.equal(spawnArgsList[0].includes('--no-restore'), true);
+
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(
+      receivedCommands.some(
+        (c) => c.type === 'spawn' && (c.companion as { id?: string })?.id === 'fresh-1',
+      ),
+    );
+
+    // Disconnecting drops active companions back to [] while autoRestore=false, and restoreOverlay() omits --no-restore.
+    await client.shutdownOverlay();
+    assert.equal(client.getCompanions().length, 0);
+    if (fs.existsSync(store.getSessionFilePath())) {
+      fs.unlinkSync(store.getSessionFilePath());
+    }
+
+    const restored = await client.restoreOverlay(true);
+    assert.equal(restored, true);
+    assert.equal(spawnArgsList.length, 2);
+    assert.equal(spawnArgsList[1].includes('--no-restore'), false);
+  } finally {
+    client.dispose();
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
