@@ -6,9 +6,10 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build --workspaces --if-present",
-    "test": "npm test --workspaces --if-present",
-    "package:vsix": "npm run package:vsix --workspace=@meme-companion/extension --if-present"
+    "build": "npm run build --workspace=@meme-companion/shared && npm run build --workspace=packages/extension",
+    "test": "npm test --workspace=@meme-companion/shared && npm test --workspace=@meme-companion/overlay && npm test --workspace=packages/extension",
+    "smoke": "node scripts/smoke-test.mjs",
+    "package:vsix": "npm run build --workspace=@meme-companion/shared && npm run package:vsix --workspace=packages/extension"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
