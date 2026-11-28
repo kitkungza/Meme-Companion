@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createInteractionController } = require('../renderer/interactionState');
-const { AEMEATH_POSES, EXTRA_RIG_META } = require('../renderer/memeRigs');
+const { AEMEATH_POSES, EXTRA_RIG_META, createMemeRig } = require('../renderer/memeRigs');
 
 test('hover mode starts paused, plays on pointer enter, and pauses on pointer leave', () => {
   const ctrl = createInteractionController({ playMode: 'hover' });
@@ -150,4 +150,202 @@ test('memeRigs defines all 6 Aemeath poses and 3 extra offline rigs with exact c
   assert.equal(EXTRA_RIG_META['bongo-cat'].caption, 'BONGO BONGO!');
   assert.equal(EXTRA_RIG_META['oiia-cat'].caption, 'O-I-I-A-I');
   assert.equal(EXTRA_RIG_META['doro-chibi'].caption, 'DORO DORO~');
+});
+
+function createMockRigEnv(AudioContextCtor) {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCancelRaf = globalThis.cancelAnimationFrame;
+
+  const elementsBySelector = new Map();
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let rafRequests = 0;
+
+  function makeElement() {
+    const attrs = new Map();
+    const el = {
+      style: {},
+      children: [],
+      setAttribute(name, value) {
+        attrs.set(name, String(value));
+      },
+      getAttribute(name) {
+        return attrs.get(name) ?? null;
+      },
+      removeAttribute(name) {
+        attrs.delete(name);
+      },
+      appendChild(child) {
+        el.children.push(child);
+        return child;
+      },
+      querySelector(selector) {
+        if (!elementsBySelector.has(selector)) {
+          elementsBySelector.set(selector, makeElement());
+        }
+        return elementsBySelector.get(selector);
+      },
+      set innerHTML(_val) {},
+    };
+    return el;
+  }
+
+  globalThis.document = {
+    createElementNS(_ns, _tag) {
+      return makeElement();
+    },
+  };
+  globalThis.window = AudioContextCtor ? { AudioContext: AudioContextCtor } : {};
+  globalThis.requestAnimationFrame = (cb) => {
+    rafRequests += 1;
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+
+  return {
+    container: makeElement(),
+    getTransform(selector) {
+      const el = elementsBySelector.get(selector);
+      return el ? el.getAttribute('transform') : null;
+    },
+    getRafRequests() {
+      return rafRequests;
+    },
+    stepRaf(timestamp) {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, cb] of entries) {
+        cb(timestamp);
+      }
+    },
+    restore() {
+      globalThis.document = prevDocument;
+      globalThis.window = prevWindow;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+    },
+  };
+}
+
+test('extra meme rigs ignore repeated setPlaying(true) without resetting animation phase', () => {
+  for (const [rigId, trackedSelector] of [
+    ['bongo-cat', '.bc-body'],
+    ['oiia-cat', '.oi-cat'],
+    ['doro-chibi', '.dr-body'],
+  ]) {
+    const env = createMockRigEnv(null);
+    try {
+      const rig = createMemeRig(env.container, rigId, { muted: true });
+      rig.setPlaying(true);
+      assert.equal(env.getRafRequests(), 1);
+
+      // Frame 1 sets startTime = 1000 (t = 0)
+      env.stepRaf(1000);
+      const t0Transform = env.getTransform(trackedSelector);
+
+      // Frame 2 at ts = 1120 (t = 0.12s)
+      env.stepRaf(1120);
+      const t120Transform = env.getTransform(trackedSelector);
+      assert.notEqual(t120Transform, t0Transform);
+
+      // Repeated setPlaying(true) (as during pointermove drag) must be a no-op
+      const requestsBeforeRepeat = env.getRafRequests();
+      rig.setPlaying(true);
+      rig.setPlaying(true);
+      assert.equal(env.getRafRequests(), requestsBeforeRepeat);
+
+      // Frame 3 at ts = 1220 must continue advancing at t = 0.22s rather than resetting to t = 0
+      env.stepRaf(1220);
+      const t220Transform = env.getTransform(trackedSelector);
+      assert.notEqual(t220Transform, t0Transform);
+
+      rig.destroy();
+    } finally {
+      env.restore();
+    }
+  }
+});
+
+test('synth controller skips scheduling oscillators while AudioContext is suspended and plays once running', async () => {
+  const createdContexts = [];
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.currentTime = 0;
+      this.destination = {};
+      this.resumeCalls = 0;
+      this.startedTimes = [];
+      this.closed = false;
+      createdContexts.push(this);
+    }
+    resume() {
+      this.resumeCalls += 1;
+      return Promise.resolve();
+    }
+    close() {
+      this.closed = true;
+      this.state = 'closed';
+      return Promise.resolve();
+    }
+    createGain() {
+      return {
+        gain: {
+          value: 0,
+          setValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+        },
+        connect() {},
+      };
+    }
+    createOscillator() {
+      const ctx = this;
+      return {
+        type: 'sine',
+        frequency: {
+          setValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+        },
+        connect() {},
+        start(when) {
+          ctx.startedTimes.push(when);
+        },
+        stop() {},
+      };
+    }
+  }
+
+  const env = createMockRigEnv(MockAudioContext);
+  try {
+    const rig = createMemeRig(env.container, 'bongo-cat', { muted: false });
+    rig.setPlaying(true);
+
+    assert.equal(createdContexts.length, 1);
+    const ctx = createdContexts[0];
+    assert.ok(ctx.resumeCalls >= 1);
+    // Suspended context must NOT queue oscillators at t = 0
+    assert.deepEqual(ctx.startedTimes, []);
+
+    // Wait > 1 bongo interval while still suspended: still 0 queued oscillators
+    await new Promise((r) => setTimeout(r, 190));
+    assert.deepEqual(ctx.startedTimes, []);
+
+    // Once user gesture resumes AudioContext, notes schedule cleanly at currentTime > 0
+    ctx.state = 'running';
+    ctx.currentTime = 2.5;
+    await new Promise((r) => setTimeout(r, 190));
+    assert.ok(ctx.startedTimes.length >= 1);
+    assert.ok(ctx.startedTimes.every((t) => t === 2.5));
+
+    rig.destroy();
+    assert.equal(ctx.closed, true);
+  } finally {
+    env.restore();
+  }
 });

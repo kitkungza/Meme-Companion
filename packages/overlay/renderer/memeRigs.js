@@ -83,7 +83,14 @@
         if (!ctx || !masterGain) {
           return;
         }
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        if (ctx.state !== 'running') {
+          return;
+        }
         const now = ctx.currentTime;
+        masterGain.gain.setValueAtTime(0.055, now);
         const osc = ctx.createOscillator();
         const env = ctx.createGain();
 
@@ -131,7 +138,7 @@
       if (!enabled) {
         return;
       }
-      if (masterGain && audioCtx) {
+      if (masterGain && audioCtx && audioCtx.state === 'running') {
         masterGain.gain.setValueAtTime(0.055, audioCtx.currentTime);
       }
       const motif = MOTIFS[activeKey] || MOTIFS.bell;
@@ -941,7 +948,11 @@
     }
 
     function setPlaying(nextPlaying) {
-      playing = Boolean(nextPlaying);
+      const boolPlaying = Boolean(nextPlaying);
+      if (playing === boolPlaying) {
+        return;
+      }
+      playing = boolPlaying;
       happyMouth.style.display = playing ? '' : 'none';
       synth.setState(playing && !muted, 'bongo-cat');
       if (playing) {
@@ -1066,7 +1077,11 @@
     }
 
     function setPlaying(nextPlaying) {
-      playing = Boolean(nextPlaying);
+      const boolPlaying = Boolean(nextPlaying);
+      if (playing === boolPlaying) {
+        return;
+      }
+      playing = boolPlaying;
       lines.style.display = playing ? '' : 'none';
       synth.setState(playing && !muted, 'oiia-cat');
       if (playing) {
@@ -1203,7 +1218,11 @@
     }
 
     function setPlaying(nextPlaying) {
-      playing = Boolean(nextPlaying);
+      const boolPlaying = Boolean(nextPlaying);
+      if (playing === boolPlaying) {
+        return;
+      }
+      playing = boolPlaying;
       sparkles.style.display = playing ? '' : 'none';
       mouthPlay.style.display = playing ? '' : 'none';
       synth.setState(playing && !muted, 'doro-chibi');
